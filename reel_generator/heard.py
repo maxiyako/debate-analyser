@@ -209,6 +209,7 @@ def snap_window(
     tail: float,
     lock_end: bool,
     max_span: float = 24.0,
+    question_keep_s: float | None = None,
 ) -> ReelWindow:
     """Move the clip onto the words that were actually spoken.
 
@@ -228,6 +229,10 @@ def snap_window(
         stamp = max(reel.stamp_at, spoken_at)
         if stamp < start:
             stamp = spoken_at
+        if question_keep_s is not None:
+            start = max(start, stamp - question_keep_s)
+            if start > stamp - 0.35:
+                start = max(0.0, stamp - 0.35)
         flag_end = reel.flag_end if reel.flag_end > stamp else end
         return ReelWindow(start, end, stamp, flag_end)
     end = spoken_end + tail

@@ -47,6 +47,7 @@ def plan_window(
     answer_seconds: float | None = None,
     lead_seconds: float | None = None,
     tail_seconds: float | None = None,
+    question_keep_s: float | None = None,
 ) -> ReelWindow:
     span = find_quote_span(words, highlight.quote)
     if highlight.kind in _QUESTION_KINDS and highlight.outcome in {"", "dodged", "partial", "interrupted"}:
@@ -59,6 +60,7 @@ def plan_window(
             lead_seconds if lead_seconds is not None else style.question_lead_s,
             tail_seconds if tail_seconds is not None else style.dodge_tail_s,
             style.dodge_max_s,
+            question_keep_s,
         )
     return _claim_window(
         highlight,
@@ -139,6 +141,7 @@ def _question_window(
     lead_seconds: float,
     tail_seconds: float,
     max_answer: float,
+    question_keep_s: float | None = None,
 ) -> ReelWindow:
     answer_at = _answer_start(highlight, lines, words, span)
     if span is not None:
@@ -148,6 +151,8 @@ def _question_window(
     clip_start = max(0.0, question_at - lead_seconds)
     if clip_start > answer_at:
         clip_start = max(0.0, answer_at - lead_seconds)
+    if question_keep_s is not None:
+        clip_start = _keep_question_end(clip_start, answer_at, question_keep_s)
     turn = next_other_turn(lines, answer_at, highlight.speaker)
     if turn is not None:
         flag_end = turn.start
@@ -158,6 +163,14 @@ def _question_window(
         clip_end = answer_at + min(answer_seconds, max_answer)
         flag_end = min(flag_end, clip_end)
     return ReelWindow(clip_start, clip_end, answer_at, flag_end)
+
+
+def _keep_question_end(clip_start: float, answer_at: float, question_keep_s: float) -> float:
+    """Drop the early question. The last seconds before the answer stay."""
+    start = max(clip_start, answer_at - question_keep_s)
+    if start > answer_at - 0.35:
+        start = max(0.0, answer_at - 0.35)
+    return start
 
 
 def _claim_window(

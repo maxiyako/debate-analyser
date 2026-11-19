@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 SR = 16000
+MIN_ENROLL_PIECE = 0.5  # shorter scraps break the embedding model's 25 ms window
 Turn = tuple[float, float, str]
 
 
@@ -111,7 +112,11 @@ def select_enrollment(
         for p0, p1 in sorted(spans, key=lambda p: (-(p[1] - p[0]), p[0])):
             if total >= max_seconds:
                 break
+            if p1 - p0 < MIN_ENROLL_PIECE:
+                continue
             take = min(p1 - p0, max_seconds - total)
+            if take < MIN_ENROLL_PIECE:
+                continue
             chosen.append((p0, p1 if take >= p1 - p0 else p0 + take))
             total += take
         if total >= min_seconds:
@@ -175,8 +180,13 @@ def enroll(
 ) -> dict[str, np.ndarray]:
     out: dict[str, np.ndarray] = {}
     for speaker, pieces in spans.items():
-        vecs = [embedder.embed(_slice(audio, s, e)) for s, e in pieces]
-        out[speaker] = np.mean(np.stack(vecs), axis=0)
+        vecs = [
+            embedder.embed(chunk)
+            for s, e in pieces
+            if len(chunk := _slice(audio, s, e)) >= int(MIN_ENROLL_PIECE * SR)
+        ]
+        if vecs:
+            out[speaker] = np.mean(np.stack(vecs), axis=0)
     return out
 
 

@@ -28,6 +28,7 @@ from reel_generator.heard import captions_from_heard, snap_window, transcribe_sp
 from reel_generator.highlight import (
     CIVILITY_LISTS,
     BEHAVIOUR_LISTS,
+    Highlight,
     build_highlight_path,
     highlight_from_report,
     load_report,
@@ -48,6 +49,7 @@ from reel_generator.render import (
     run_ffmpeg,
 )
 from reel_generator.scoreboard import (
+    ScoreEvent,
     board_for_highlight,
     burn_hud,
     collect_score_events,
@@ -94,11 +96,16 @@ def generate(
     frame_with_llm: bool = True,
     hear: bool | None = None,
     answer_speed: float | None = None,
+    end_card: bool = True,
+    prepared: Highlight | None = None,
+    score_events: list[ScoreEvent] | None = None,
+    question_keep_s: float | None = None,
+    answer_pitch: bool = False,
 ) -> ReelResult:
     style = style or ReelStyle()
     data_dir = data_dir or DEFAULT_DATA_DIR
     report = load_report(find_report(data_dir, discussion_id))
-    item = highlight_from_report(report, highlight, discussion_id)
+    item = prepared if prepared is not None else highlight_from_report(report, highlight, discussion_id)
     if answer_speed is not None and item.outcome != "dodged":
         raise ValueError("answer_speed is only for a dodged question")
     lines = load_transcript(find_transcript(data_dir, discussion_id))
@@ -155,6 +162,7 @@ def generate(
         style,
         lead_seconds=lead_seconds,
         tail_seconds=tail_seconds,
+        question_keep_s=question_keep_s,
     )
     if hear is None:
         hear = not dry_run
@@ -181,6 +189,7 @@ def generate(
                 tail=tail_seconds,
                 lock_end=question,
                 max_span=style.claim_max_s,
+                question_keep_s=question_keep_s,
             )
             logger.warning(
                 "Heard snap: clip start %.2fs -> %.2fs (stamp %.2fs).",
@@ -280,7 +289,11 @@ def generate(
             )
         run_ffmpeg(command)
         if uses_board:
-            events = collect_score_events(report, lines, discussion_id)
+            events = (
+                score_events
+                if score_events is not None
+                else collect_score_events(report, lines, discussion_id)
+            )
             board = board_for_highlight(events, item, report)
             with tempfile.TemporaryDirectory(prefix="hud-") as raw:
                 frames = render_hud(board, Path(raw), style)
@@ -292,6 +305,8 @@ def generate(
                     stamp_end=stamp_end,
                     style=style,
                     answer_speed=answer_speed,
+                    end_card=end_card,
+                    answer_pitch=answer_pitch,
                 )
         rendered = True
 

@@ -1,12 +1,14 @@
-"""Match-style HUD. One discipline, two speakers, score ticks when the stamp hits.
+"""Match-style HUD. One discipline, the scored guests, score ticks when the stamp hits.
 
-The number on screen is how many events of this category that speaker already
-has at this moment in the debate. The caught action adds one, in time with
-the blinking stamp.
+Two guests stay left and right. Three or four guests share one bar, still
+without the moderator, who is not scored on these metrics. The number on
+screen is how many events of this category that speaker already has at this
+moment. The caught action adds one, in time with the blinking stamp.
 """
 
 from __future__ import annotations
 
+import logging
 import subprocess
 import tempfile
 import unicodedata
@@ -21,14 +23,19 @@ from reel_generator.highlight import (
 )
 from reel_generator.transcript import TranscriptLine, speaker_match
 
+logger = logging.getLogger(__name__)
+
 # key, on-screen label, chip colour
 _CATEGORIES: dict[tuple[str, str], tuple[str, str, str]] = {
     ("fact", "False"): ("loz", "LOŽ", "#FF0000"),
     ("fact", "Misleading"): ("misleading", "ZAVÁDZAJÚCE", "#FF6A00"),
     ("incivility", ""): ("incivility", "ÚTOK", "#FF0000"),
+    ("fair_conduct", ""): ("fair", "FÉR", "#1F7A3A"),
     ("question_dodging", "dodged"): ("dodge", "NEODPOVEDANIE", "#FF0000"),
     ("question_audit", "dodged"): ("dodge", "NEODPOVEDANIE", "#FF0000"),
 }
+
+_STRIP_FOUR = 168
 
 _STRIP_H = 96
 _BAR_TOP = 8
@@ -54,6 +61,14 @@ class ScoreEvent:
 
 
 @dataclass(frozen=True)
+class ScoreSlot:
+    name: str
+    speaker: str
+    before: int
+    after: int
+
+
+@dataclass(frozen=True)
 class ScoreBoard:
     left_name: str
     right_name: str
@@ -65,7 +80,9 @@ class ScoreBoard:
     left_after: int
     right_before: int
     right_after: int
-    scoring_side: str  # "left" or "right"
+    scoring_side: str  # "left" or "right" when the hit is one of the first two
+    slots: tuple[ScoreSlot, ...] = ()
+    scoring_index: int = 0
 
 
 @dataclass(frozen=True)
@@ -86,8 +103,8 @@ def scoreboard_applies(highlight: Highlight) -> bool:
 
 def category_of(highlight: Highlight) -> tuple[str, str, str]:
     key = (highlight.kind, highlight.outcome if highlight.kind == "fact" or highlight.outcome == "dodged" else "")
-    if highlight.kind == "incivility":
-        key = ("incivility", "")
+    if highlight.kind in {"incivility", "fair_conduct"}:
+        key = (highlight.kind, "")
     found = _CATEGORIES.get(key)
     if found is None:
         raise ValueError(
@@ -114,7 +131,9 @@ def collect_score_events(
         index = seen.get((speaker, verdict), 0)
         seen[(speaker, verdict)] = index + 1
         path = build_highlight_path(speaker, "facts", index, verdict=verdict)
-        item = highlight_from_report(report, path, discussion_id, lines)
+        item = _place(report, path, discussion_id, lines)
+        if item is None:
+            continue
         cat, _label, _accent = category_of(item)
         events.append(
             ScoreEvent(item.speaker, cat, item.timestamp_s, order, item.source_path)
@@ -126,21 +145,64 @@ def collect_score_events(
         civility = block.get("civility") or {}
         for index, _text in enumerate(civility.get("incivility") or []):
             path = build_highlight_path(speaker, "incivility", index)
-            item = highlight_from_report(report, path, discussion_id, lines)
+            item = _place(report, path, discussion_id, lines)
+            if item is None:
+                continue
             events.append(
                 ScoreEvent(item.speaker, "incivility", item.timestamp_s, order, item.source_path)
             )
             order += 1
+        for index, _text in enumerate(civility.get("fair_conduct") or []):
+            path = build_highlight_path(speaker, "fair_conduct", index)
+            item = _place(report, path, discussion_id, lines)
+            if item is None:
+                continue
+            events.append(
+                ScoreEvent(item.speaker, "fair", item.timestamp_s, order, item.source_path)
+            )
+            order += 1
         for index, _text in enumerate(block.get("question_dodging") or []):
             path = build_highlight_path(speaker, "question_dodging", index)
-            item = highlight_from_report(report, path, discussion_id, lines)
-            if item.outcome != "dodged":
+            item = _place(report, path, discussion_id, lines)
+            if item is None or item.outcome != "dodged":
                 continue
             events.append(
                 ScoreEvent(item.speaker, "dodge", item.timestamp_s, order, item.source_path)
             )
             order += 1
+
+    seen_dodge: dict[str, int] = {}
+    for audit in report.get("question_audit") or []:
+        if str(audit.get("outcome") or "") != "dodged":
+            continue
+        speaker = str(audit.get("addressee") or "")
+        index = seen_dodge.get(speaker, 0)
+        seen_dodge[speaker] = index + 1
+        path = build_highlight_path(speaker, "question_audit", index, outcome="dodged")
+        item = _place(report, path, discussion_id, lines)
+        if item is None:
+            continue
+        if any(
+            event.category == "dodge"
+            and speaker_match(event.speaker, item.speaker)
+            and abs(event.timestamp_s - item.timestamp_s) < 15
+            for event in events
+        ):
+            continue
+        events.append(
+            ScoreEvent(item.speaker, "dodge", item.timestamp_s, order, item.source_path)
+        )
+        order += 1
     return events
+
+
+def _place(report: dict, path: str, discussion_id: str, lines: list[TranscriptLine]):
+    """One score event, or None when the quote cannot be placed on the transcript."""
+    try:
+        return highlight_from_report(report, path, discussion_id, lines)
+    except ValueError as exc:
+        logger.warning("Skipping score event %s: %s", path, exc)
+        return None
 
 
 def board_for_highlight(
@@ -154,8 +216,19 @@ def board_for_highlight(
         None,
     )
     if current is None:
+        current = next(
+            (
+                event
+                for event in events
+                if event.category == category
+                and speaker_match(event.speaker, highlight.speaker)
+                and abs(event.timestamp_s - highlight.timestamp_s) < 15
+            ),
+            None,
+        )
+    if current is None:
         raise KeyError(f"highlight {highlight.source_path} is not in the score events")
-    left_speaker, right_speaker = _debaters(report)
+    speakers = _panel_speakers(report, highlight)
     moment = (current.timestamp_s, current.order)
 
     def tally(speaker: str) -> int:
@@ -167,21 +240,35 @@ def board_for_highlight(
             and (event.timestamp_s, event.order) < moment
         )
 
-    left_before = tally(left_speaker)
-    right_before = tally(right_speaker)
-    scoring_side = "left" if speaker_match(highlight.speaker, left_speaker) else "right"
+    scoring_index = next(
+        index
+        for index, speaker in enumerate(speakers)
+        if speaker_match(highlight.speaker, speaker)
+    )
+    slots = tuple(
+        ScoreSlot(
+            name=_short_name(speaker),
+            speaker=speaker,
+            before=tally(speaker),
+            after=tally(speaker) + (1 if index == scoring_index else 0),
+        )
+        for index, speaker in enumerate(speakers)
+    )
+    left, right = slots[0], slots[1]
     return ScoreBoard(
-        left_name=_short_name(left_speaker),
-        right_name=_short_name(right_speaker),
-        left_speaker=left_speaker,
-        right_speaker=right_speaker,
+        left_name=left.name,
+        right_name=right.name,
+        left_speaker=left.speaker,
+        right_speaker=right.speaker,
         label=label,
         accent=accent,
-        left_before=left_before,
-        left_after=left_before + (1 if scoring_side == "left" else 0),
-        right_before=right_before,
-        right_after=right_before + (1 if scoring_side == "right" else 0),
-        scoring_side=scoring_side,
+        left_before=left.before,
+        left_after=left.after,
+        right_before=right.before,
+        right_after=right.after,
+        scoring_side="left" if scoring_index == 0 else "right",
+        slots=slots,
+        scoring_index=scoring_index,
     )
 
 
@@ -192,9 +279,9 @@ def render_hud(board: ScoreBoard, destination_dir: Path, style: ReelStyle | None
     before = destination_dir / "hud_before.png"
     after = destination_dir / "hud_after.png"
     flash = destination_dir / "hud_flash.png"
-    _paint(before, board, board.left_before, board.right_before, style.width, font_file, flash=False)
-    _paint(after, board, board.left_after, board.right_after, style.width, font_file, flash=False)
-    _paint(flash, board, board.left_after, board.right_after, style.width, font_file, flash=True)
+    _paint(before, board, "before", style.width, font_file, flash=False)
+    _paint(after, board, "after", style.width, font_file, flash=False)
+    _paint(flash, board, "after", style.width, font_file, flash=True)
     return HudFrames(before, after, flash)
 
 
@@ -211,15 +298,32 @@ def _retimed_video(stamp_start: float, answer_speed: float | None) -> str:
     )
 
 
-def _retimed_audio(stamp_start: float, answer_speed: float | None, _duration_s: float) -> str:
+def _retimed_audio(
+    stamp_start: float,
+    answer_speed: float | None,
+    _duration_s: float,
+    pad_s: float = _END_CARD_S,
+    pitch: bool = False,
+) -> str:
+    pad = f",apad=pad_dur={pad_s:.3f}" if pad_s else ""
     if not answer_speed:
-        return f"[0:a]apad=pad_dur={_END_CARD_S:.3f}[aout]"
+        return f"[0:a]anull{pad}[aout]" if pad else "[0:a]anull[aout]"
     start = f"{stamp_start:.3f}"
+    if pitch:
+        # asetrate plays the same samples faster, so the pitch rises with the speed.
+        rate = 48000
+        head = f",aresample={rate}[ah]"
+        tail = (
+            f",aresample={rate},asetrate={int(rate * answer_speed)},aresample={rate}[at]"
+        )
+    else:
+        head = "[ah]"
+        tail = f",atempo={answer_speed:.3f}[at]"
     return (
         f"[0:a]asplit[ahead][atail];"
-        f"[ahead]atrim=end={start},asetpts=PTS-STARTPTS[ah];"
-        f"[atail]atrim=start={start},asetpts=PTS-STARTPTS,atempo={answer_speed:.3f}[at];"
-        f"[ah][at]concat=n=2:v=0:a=1,apad=pad_dur={_END_CARD_S:.3f}[aout]"
+        f"[ahead]atrim=end={start},asetpts=PTS-STARTPTS{head};"
+        f"[atail]atrim=start={start},asetpts=PTS-STARTPTS{tail};"
+        f"[ah][at]concat=n=2:v=0:a=1{pad}[aout]"
     )
 
 
@@ -232,12 +336,16 @@ def burn_hud(
     stamp_end: float,
     style: ReelStyle | None = None,
     answer_speed: float | None = None,
+    end_card: bool = True,
+    answer_pitch: bool = False,
 ) -> None:
     """Overlay the HUD on a finished reel. Score swaps when the flagged line starts.
 
     The bar blinks yellow for one second from that moment, then holds the new
-    score. The last 3 seconds are a blurred end card. `answer_speed` plays a
-    dodge answer (from the flag on) faster.
+    score. The last 3 seconds are a blurred end card, unless `end_card` is
+    false (a medley segment). The footer stays either way. `answer_speed`
+    plays a dodge answer (from the flag on) faster. `answer_pitch` raises the
+    tone with the speed, the way a record does.
     """
     style = style or ReelStyle()
     duration = _duration(video)
@@ -246,7 +354,8 @@ def burn_hud(
     else:
         content = duration
         answer_speed = None
-    total = content + _END_CARD_S
+    pad = _END_CARD_S if end_card else 0.0
+    total = content + pad
     # Banner only. One second, twice the old stamp rate, then locked.
     period = (style.blink_on_s + style.blink_off_s) / 2
     on = style.blink_on_s / 2
@@ -257,25 +366,32 @@ def burn_hud(
     phase = f"lt(mod(t-{start}\\,{period:.3f})\\,{on:.3f})"
     shown = f"gte(t\\,{start})*(gte(t\\,{end})+lt(t\\,{end})*{phase})"
     src = _retimed_video(stamp_start, answer_speed)
-    graph = (
+    scored = (
         f"{src}"
         f"[src][1:v]overlay=x=0:y=0:enable='lt(t\\,{start})'[pre];"
         f"[pre][2:v]overlay=x=0:y=0:enable='{shown}'[scored];"
         f"[scored][3:v]overlay=x=0:y=0:enable='gte(t\\,{start})*lt(t\\,{end})*{phase}'[played];"
-        f"[played]tpad=stop_mode=clone:stop_duration={_END_CARD_S:.3f}[padded];"
-        f"[padded]split[clean][toblur];"
-        f"[toblur]gblur=sigma={style.blur_sigma:.0f}[blurred];"
-        f"[clean][blurred]overlay=enable='gte(t\\,{cut})'[soft];"
-        f"[soft][4:v]overlay=enable='gte(t\\,{cut})'[card];"
-        f"[card][5:v]overlay=x=0:y=0[vout]"
     )
+    if end_card:
+        graph = (
+            f"{scored}"
+            f"[played]tpad=stop_mode=clone:stop_duration={_END_CARD_S:.3f}[padded];"
+            f"[padded]split[clean][toblur];"
+            f"[toblur]gblur=sigma={style.blur_sigma:.0f}[blurred];"
+            f"[clean][blurred]overlay=enable='gte(t\\,{cut})'[soft];"
+            f"[soft][4:v]overlay=enable='gte(t\\,{cut})'[card];"
+            f"[card][5:v]overlay=x=0:y=0[vout]"
+        )
+    else:
+        graph = f"{scored}[played][4:v]overlay=x=0:y=0[vout]"
     end_dir = Path(tempfile.mkdtemp(prefix="endcard-"))
-    end_card = end_dir / "endcard.png"
+    end_card_path = end_dir / "endcard.png"
     footer = end_dir / "footer.png"
-    render_end_card(end_card, style)
+    if end_card:
+        render_end_card(end_card_path, style)
     render_footer(footer, style)
     if _has_audio(video):
-        graph += ";" + _retimed_audio(stamp_start, answer_speed, duration)
+        graph += ";" + _retimed_audio(stamp_start, answer_speed, duration, pad, answer_pitch)
     command = [
         "ffmpeg",
         "-y",
@@ -301,12 +417,17 @@ def burn_hud(
         f"{total:.3f}",
         "-i",
         str(frames.flash),
-        "-loop",
-        "1",
-        "-t",
-        f"{total:.3f}",
-        "-i",
-        str(end_card),
+    ]
+    if end_card:
+        command += [
+            "-loop",
+            "1",
+            "-t",
+            f"{total:.3f}",
+            "-i",
+            str(end_card_path),
+        ]
+    command += [
         "-loop",
         "1",
         "-t",
@@ -336,7 +457,7 @@ def burn_hud(
     try:
         completed = subprocess.run(command, capture_output=True, text=True)
     finally:
-        end_card.unlink(missing_ok=True)
+        end_card_path.unlink(missing_ok=True)
         footer.unlink(missing_ok=True)
         end_dir.rmdir()
     if completed.returncode != 0:
@@ -393,8 +514,7 @@ def _stamp_pixels(path: Path) -> int:
 def _paint(
     destination: Path,
     board: ScoreBoard,
-    left_score: int,
-    right_score: int,
+    phase: str,
     width: int,
     font_file: Path | None,
     *,
@@ -402,11 +522,21 @@ def _paint(
 ) -> None:
     from PIL import Image, ImageDraw, ImageFont
 
-    canvas = Image.new("RGBA", (width, _STRIP_H), (0, 0, 0, 0))
+    slots = board.slots or (
+        ScoreSlot(board.left_name, board.left_speaker, board.left_before, board.left_after),
+        ScoreSlot(board.right_name, board.right_speaker, board.right_before, board.right_after),
+    )
+    scores = [slot.before if phase == "before" else slot.after for slot in slots]
+    wide = len(slots) > 2
+    height = _STRIP_FOUR if wide else _STRIP_H
+    canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(canvas)
-    name_font = _font(ImageFont, font_file, 34)
-    score_font = _font(ImageFont, font_file, 52)
+    name_size = 28 if wide else 34
+    score_size = 44 if wide else 52
+    name_font = _font(ImageFont, font_file, name_size)
+    score_font = _font(ImageFont, font_file, score_size)
     label_font = _font(ImageFont, font_file, 30)
+    bar_bottom = height - 8 if wide else _BAR_BOTTOM
     if flash:
         bar_fill = _FLASH_YELLOW
         name_fill = (10, 10, 10, 255)
@@ -418,39 +548,127 @@ def _paint(
         stroke = (0, 0, 0, 255)
         chip_text = (255, 255, 255, 255)
     draw.rounded_rectangle(
-        (16, _BAR_TOP, width - 16, _BAR_BOTTOM),
+        (16, _BAR_TOP, width - 16, bar_bottom),
         radius=22,
         fill=bar_fill,
     )
-    _chip(draw, board.label, label_font, width, _rgba(board.accent, 255), chip_text)
-    for side, score, anchor, align in (
-        ("left", left_score, 40, "left"),
-        ("right", right_score, width - 40, "right"),
-    ):
-        _side(
+    chip_y = 46 if wide else None
+    _chip(draw, board.label, label_font, width, _rgba(board.accent, 255), chip_text, cy=chip_y)
+    if wide:
+        _paint_columns(
             draw,
-            f"{board.left_name if side == 'left' else board.right_name}:",
-            str(score),
+            slots,
+            scores,
+            board,
             name_font,
             score_font,
-            x=anchor,
-            align=align,
+            width,
             name_fill=name_fill,
-            score_fill=_score_fill(board, side, score, flash=flash),
             stroke_fill=stroke,
+            flash=flash,
         )
+    else:
+        for index, score, anchor, align in (
+            (0, scores[0], 40, "left"),
+            (1, scores[1], width - 40, "right"),
+        ):
+            _side(
+                draw,
+                f"{slots[index].name}:",
+                str(score),
+                name_font,
+                score_font,
+                x=anchor,
+                align=align,
+                name_fill=name_fill,
+                score_fill=_score_fill(board, index, score, flash=flash),
+                stroke_fill=stroke,
+            )
     canvas.save(destination)
 
 
-def _score_is_hot(board: ScoreBoard, side: str, score: int) -> bool:
-    before = board.left_before if side == "left" else board.right_before
-    return side == board.scoring_side and score != before
+def _paint_columns(
+    draw,
+    slots: tuple[ScoreSlot, ...],
+    scores: list[int],
+    board: ScoreBoard,
+    name_font,
+    score_font,
+    width: int,
+    *,
+    name_fill: tuple[int, int, int, int],
+    stroke_fill: tuple[int, int, int, int],
+    flash: bool,
+) -> None:
+    inner_left, inner_right = 28, width - 28
+    col_w = (inner_right - inner_left) / len(slots)
+    cy = 112
+    for index, slot in enumerate(slots):
+        score = scores[index]
+        cx = inner_left + col_w * (index + 0.5)
+        _centered_pair(
+            draw,
+            f"{slot.name}:",
+            str(score),
+            name_font,
+            score_font,
+            cx=cx,
+            cy=cy,
+            name_fill=name_fill,
+            score_fill=_score_fill(board, index, score, flash=flash),
+            stroke_fill=stroke_fill,
+        )
+
+
+def _centered_pair(
+    draw,
+    name: str,
+    score: str,
+    name_font,
+    score_font,
+    *,
+    cx: float,
+    cy: float,
+    name_fill: tuple[int, int, int, int],
+    score_fill: tuple[int, int, int, int],
+    stroke_fill: tuple[int, int, int, int],
+) -> None:
+    name_box = draw.textbbox((0, 0), name, font=name_font)
+    score_box = draw.textbbox((0, 0), score, font=score_font, stroke_width=4)
+    name_w = name_box[2] - name_box[0]
+    score_w = score_box[2] - score_box[0]
+    gap = 8
+    total = name_w + gap + score_w
+    origin = cx - total / 2
+    name_h = name_box[3] - name_box[1]
+    score_h = score_box[3] - score_box[1]
+    draw.text(
+        (origin, cy - name_h / 2 - name_box[1]),
+        name,
+        font=name_font,
+        fill=name_fill,
+    )
+    draw.text(
+        (origin + name_w + gap, cy - score_h / 2 - score_box[1]),
+        score,
+        font=score_font,
+        fill=score_fill,
+        stroke_width=4,
+        stroke_fill=stroke_fill,
+    )
+
+
+def _score_is_hot(board: ScoreBoard, index: int, score: int) -> bool:
+    before = board.slots[index].before if board.slots else (
+        board.left_before if index == 0 else board.right_before
+    )
+    return index == board.scoring_index and score != before
 
 
 def _score_fill(
-    board: ScoreBoard, side: str, score: int, *, flash: bool
+    board: ScoreBoard, index: int, score: int, *, flash: bool
 ) -> tuple[int, int, int, int]:
-    if _score_is_hot(board, side, score):
+    if _score_is_hot(board, index, score):
         if flash:
             return (10, 10, 10, 255)
         return (255, 230, 0, 255)
@@ -466,12 +684,14 @@ def _chip(
     width: int,
     fill: tuple[int, int, int, int],
     text_fill: tuple[int, int, int, int],
+    cy: float | None = None,
 ) -> None:
     box = draw.textbbox((0, 0), label, font=font)
     text_w = box[2] - box[0]
     text_h = box[3] - box[1]
     cx = width / 2
-    cy = (_BAR_TOP + _BAR_BOTTOM) / 2
+    if cy is None:
+        cy = (_BAR_TOP + _BAR_BOTTOM) / 2
     pad_x, pad_y = 16, 10
     rect = (
         cx - text_w / 2 - pad_x,
@@ -529,16 +749,38 @@ def _side(
     )
 
 
-def _debaters(report: dict) -> tuple[str, str]:
+def _panel_speakers(report: dict, highlight: Highlight) -> list[str]:
+    """Scored guests only. The moderator is not on this metric, so the bar never shows them."""
+    moderator = _moderator(report)
     rows = ((report.get("verdict") or {}).get("scoreboard")) or []
     names = [str(row.get("speaker") or "") for row in rows if row.get("speaker")]
-    if len(names) >= 2:
-        return names[0], names[1]
-    blocks = (report.get("behavioral_analysis") or {}).get("speakers") or []
-    names = [str(block.get("speaker") or "") for block in blocks if block.get("speaker")]
-    if len(names) >= 2:
-        return names[0], names[1]
-    raise ValueError("report has fewer than two speakers")
+    if len(names) < 2:
+        blocks = (report.get("behavioral_analysis") or {}).get("speakers") or []
+        names = [str(block.get("speaker") or "") for block in blocks if block.get("speaker")]
+    kept: list[str] = []
+    for name in names:
+        if not name or name in {"Záznam", "Zaznam"}:
+            continue
+        if moderator and speaker_match(name, moderator):
+            continue
+        if any(speaker_match(name, seen) for seen in kept):
+            continue
+        kept.append(name)
+    if len(kept) < 2:
+        raise ValueError("report has fewer than two speakers")
+    shown = kept[:4]
+    if any(speaker_match(highlight.speaker, name) for name in shown):
+        return shown
+    if any(speaker_match(highlight.speaker, name) for name in kept):
+        return [*shown[:3], highlight.speaker]
+    raise KeyError(f"{highlight.speaker} is not a scored guest")
+
+
+def _moderator(report: dict) -> str:
+    for entry in (report.get("speaker_map") or {}).get("entries") or []:
+        if entry.get("role") == "moderator" and entry.get("name"):
+            return str(entry["name"])
+    return ""
 
 
 def _short_name(full: str) -> str:

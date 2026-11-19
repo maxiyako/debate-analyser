@@ -34,6 +34,7 @@ def test_scoreboard_replaces_the_stamp_only_for_counted_fouls():
     assert scoreboard_applies(_highlight("fact", "False"))
     assert scoreboard_applies(_highlight("fact", "Misleading"))
     assert scoreboard_applies(_highlight("incivility", ""))
+    assert scoreboard_applies(_highlight("fair_conduct", ""))
     assert scoreboard_applies(_highlight("question_dodging", "dodged"))
     assert scoreboard_applies(_highlight("question_audit", "dodged")) is True
     assert scoreboard_applies(_highlight("fact", "Unverified")) is False
@@ -61,3 +62,47 @@ def test_danko_lie_ticks_from_zero_while_grohling_stays_clear():
     assert sum(1 for event in events if event.category == "misleading") == 3
     assert sum(1 for event in events if event.category == "incivility") == 6
     assert sum(1 for event in events if event.category == "dodge") == 3
+
+
+def test_four_guests_fill_the_bar_and_the_moderator_stays_off_it(tmp_path):
+    from PIL import Image
+
+    from reel_generator.scoreboard import ScoreEvent, render_hud
+
+    report = {
+        "speaker_map": {"entries": [{"role": "moderator", "name": "Braňo Král"}]},
+        "verdict": {
+            "scoreboard": [
+                {"speaker": "Beáta Jurík"},
+                {"speaker": "Ján Hargaš"},
+                {"speaker": "Igor Melicher"},
+                {"speaker": "Zuzana Plevíková"},
+            ]
+        },
+    }
+    item = Highlight(
+        discussion_id="x",
+        speaker="Igor Melicher",
+        kind="incivility",
+        index=2,
+        source_path="hit",
+        timestamp_s=10.0,
+        timestamp_label="00:10",
+        quote="matke vášho pána",
+        detail="matke vášho pána",
+        outcome="",
+        stamp_text="ÚTOK",
+        stamp_key="incivility",
+    )
+    events = [
+        ScoreEvent("Zuzana Plevíková", "incivility", 5.0, 0, "earlier"),
+        ScoreEvent("Igor Melicher", "incivility", 10.0, 1, "hit"),
+    ]
+    board = board_for_highlight(events, item, report)
+    assert [slot.name for slot in board.slots] == ["Jurik", "Hargas", "Melicher", "Plevikova"]
+    assert "Kral" not in [slot.name for slot in board.slots]
+    assert board.scoring_index == 2
+    assert (board.slots[2].before, board.slots[2].after) == (0, 1)
+    assert (board.slots[3].before, board.slots[3].after) == (1, 1)
+    frames = render_hud(board, tmp_path)
+    assert Image.open(frames.before).size == (1080, 168)

@@ -59,6 +59,12 @@ def test_select_enrollment_longest_clean_first_with_cap() -> None:
     assert "C" not in spans
 
 
+def test_select_enrollment_skips_slivers() -> None:
+    turns = [(0.0, 0.02, "A"), (5.0, 9.0, "A")]
+    spans = select_enrollment(turns, max_seconds=30.0, min_seconds=1.0)
+    assert spans["A"] == [(5.0, 9.0)]
+
+
 def test_select_enrollment_excludes_short_overlaps_too() -> None:
     turns = [(0.0, 10.0, "A"), (4.0, 4.2, "B"), (12.0, 16.0, "B")]
     spans = select_enrollment(turns, max_seconds=30.0, min_seconds=1.0)

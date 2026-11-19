@@ -2359,6 +2359,14 @@ def run_analysis(
     from src.selection import build_claim_funnel
     from src.validation import enforce_accusation_support, name_words, validate_report
 
+    # WORKAROUND: delete with src/packed_quotes.py. One packed "citation | citation"
+    # string counts as one foul. Remove once the producer emits one citation per item.
+    from src.packed_quotes import split_packed_quotes
+
+    packed = split_packed_quotes(report)
+    if packed:
+        logger.info("Split %d packed quote joins into separate list items", packed)
+
     report = validate_report(report, working, allowed_urls=seen_urls)
     # Speakers are already canonical here, which the guard needs: it matches
     # a fact's speaker against the transcript line labels exactly.
