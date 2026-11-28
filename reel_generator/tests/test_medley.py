@@ -228,8 +228,10 @@ def test_dodge_medley_keeps_the_end_of_the_question():
 
 
 def test_sped_answer_raises_the_pitch():
-    from reel_generator.scoreboard import _retimed_audio
+    from reel_generator.scoreboard import _retimed_audio, pitch_follows_speed
 
+    assert pitch_follows_speed(2.5, False) is True
+    assert pitch_follows_speed(1.0, False) is False
     tape = _retimed_audio(3.0, 3.0, 12.0, 0.0, True)
     assert "asetrate=144000" in tape
     assert "atempo" not in tape

@@ -298,6 +298,13 @@ def _retimed_video(stamp_start: float, answer_speed: float | None) -> str:
     )
 
 
+def pitch_follows_speed(answer_speed: float | None, answer_pitch: bool) -> bool:
+    """A sped-up dodge answer rises in pitch. Slow playback keeps the requested tone."""
+    if answer_speed is not None and answer_speed > 1:
+        return True
+    return answer_pitch
+
+
 def _retimed_audio(
     stamp_start: float,
     answer_speed: float | None,
@@ -343,14 +350,14 @@ def burn_hud(
 
     The bar blinks yellow for one second from that moment, then holds the new
     score. The last 3 seconds are a blurred end card, unless `end_card` is
-    false (a medley segment). The footer stays either way. `answer_speed`
-    plays a dodge answer (from the flag on) faster. `answer_pitch` raises the
-    tone with the speed, the way a record does.
+    false (a medley segment).     The footer stays either way. `answer_speed` plays a dodge answer (from the
+    flag on) faster and raises the pitch with it, the way a faster tape does.
     """
     style = style or ReelStyle()
     duration = _duration(video)
     if answer_speed is not None and answer_speed > 1:
         content = stamp_start + max(0.0, duration - stamp_start) / answer_speed
+        answer_pitch = pitch_follows_speed(answer_speed, answer_pitch)
     else:
         content = duration
         answer_speed = None

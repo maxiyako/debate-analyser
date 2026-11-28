@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import unicodedata
 from pathlib import Path
 
 from reel_generator.align import Word, _extract_wav
@@ -250,31 +251,149 @@ def captions_from_heard(
     clip_start: float,
     clip_end: float,
 ) -> list[Word]:
-    """Clock from the clip transcript. Spelling from the debate transcript when it matches.
+    """Clock from the clip. Spelling from the corrected transcript.
 
+    Whisper times each word. A token that matches a corrected word keeps that
+    spelling. A token that does not, but sits in a gap with the same number of
+    unused corrected words, takes those words and keeps the heard clock.
     Words the clip never plays, including a first word cut off at the start, are omitted.
+    A long mishearing that swallowed the next corrected words gives those words its span.
     """
-    pool = [word for word in planned if clip_start - 2.0 <= word.start <= clip_end + 2.0]
-    cursor = 0
-    captions: list[Word] = []
+    pool = [
+        index
+        for index, word in enumerate(planned)
+        if clip_start - 2.0 <= word.start <= clip_end + 2.0
+    ]
+    used: set[int] = set()
+    assigned: list[tuple[Word, int | None]] = []
     for spoken in heard:
         if spoken.start < clip_start - 0.05 or spoken.start >= clip_end:
             continue
-        match = None
-        for look in range(cursor, min(cursor + 6, len(pool))):
-            if _same(pool[look].text, spoken.text):
-                match = pool[look]
-                cursor = look + 1
-                break
-        text = match.text if match is not None else spoken.text.strip()
-        speaker = match.speaker if match is not None else _speaker_near(pool, spoken.start)
-        captions.append(Word(text, spoken.start, spoken.end, speaker))
+        match = _best_planned(planned, pool, used, spoken)
+        if match is not None:
+            used.add(match)
+        assigned.append((spoken, match))
+    _fill_corrected_gaps(planned, used, assigned)
+
+    captions: list[Word] = []
+    for spoken, index in assigned:
+        if index is None:
+            captions.append(
+                Word(spoken.text.strip(), spoken.start, spoken.end, _speaker_near(
+                    [planned[i] for i in pool], spoken.start
+                ))
+            )
+            continue
+        exact = _fold(planned[index].text) == _fold(spoken.text)
+        # Only a near-match may own the following corrected words. A gap fill
+        # is a different word on the same clock and must not eat them.
+        group = [index]
+        if not exact and _same(planned[index].text, spoken.text):
+            group = [index, *_swallowed_tail(planned, index, used, spoken)]
+        for extra in group[1:]:
+            used.add(extra)
+        span = max(0.04, spoken.end - spoken.start)
+        step = span / len(group)
+        for offset, planned_index in enumerate(group):
+            word = planned[planned_index]
+            start = spoken.start + offset * step
+            captions.append(Word(word.text, start, start + step, word.speaker))
     return captions
 
 
+def _fill_corrected_gaps(
+    planned: list[Word],
+    used: set[int],
+    assigned: list[tuple[Word, int | None]],
+) -> None:
+    """Replace a run of unrecognized heard tokens with the corrected words in that gap.
+
+    The heard start and end stay. Counts must match, and both edges of the gap
+    must be the same speaker, so an extra word is not renamed into the next turn.
+    """
+    cursor = 0
+    while cursor < len(assigned):
+        if assigned[cursor][1] is not None:
+            cursor += 1
+            continue
+        start = cursor
+        while cursor < len(assigned) and assigned[cursor][1] is None:
+            cursor += 1
+        prev = assigned[start - 1][1] if start else None
+        nxt = assigned[cursor][1] if cursor < len(assigned) else None
+        if prev is None or nxt is None:
+            continue
+        if planned[prev].speaker != planned[nxt].speaker:
+            continue
+        speaker = planned[prev].speaker
+        lo = min(planned[prev].start, planned[nxt].start)
+        hi = max(planned[prev].start, planned[nxt].start)
+        candidates = [
+            index
+            for index, word in enumerate(planned)
+            if index not in used and word.speaker == speaker and lo < word.start < hi
+        ]
+        if len(candidates) != cursor - start:
+            continue
+        candidates.sort(key=lambda index: (planned[index].start, index))
+        for offset, index in enumerate(candidates):
+            spoken = assigned[start + offset][0]
+            assigned[start + offset] = (spoken, index)
+            used.add(index)
+
+
+def _best_planned(
+    planned: list[Word],
+    pool: list[int],
+    used: set[int],
+    spoken: Word,
+) -> int | None:
+    """Nearest corrected word that is the same token, not merely the next six in file order.
+
+    Overlapping turns share a timestamp, so file order is not speech order.
+    """
+    best: int | None = None
+    best_key: tuple[int, float] | None = None
+    for index in pool:
+        if index in used or not _same(planned[index].text, spoken.text):
+            continue
+        delta = abs(planned[index].start - spoken.start)
+        if delta > 12.0:
+            continue
+        exact = _fold(planned[index].text) == _fold(spoken.text)
+        key = (0 if exact else 1, delta)
+        if best_key is None or key < best_key:
+            best_key = key
+            best = index
+    return best
+
+
+def _swallowed_tail(
+    planned: list[Word],
+    anchor: int,
+    used: set[int],
+    spoken: Word,
+) -> list[int]:
+    """Corrected words one misheard token ate, when its span is long enough to say them."""
+    room = spoken.end - spoken.start
+    speaker = planned[anchor].speaker
+    taken: list[int] = []
+    for index in range(anchor + 1, len(planned)):
+        if index in used or planned[index].speaker != speaker:
+            break
+        if planned[index].start + 0.05 < planned[anchor].start:
+            break
+        if planned[index].start - planned[anchor].start > 8.0:
+            break
+        if room < 0.12 * (len(taken) + 2) or len(taken) >= 4:
+            break
+        taken.append(index)
+    return taken
+
+
 def _same(left: str, right: str) -> bool:
-    a = _norm(left)
-    b = _norm(right)
+    a = _fold(left)
+    b = _fold(right)
     if not a or not b:
         return False
     if a == b:
@@ -283,8 +402,9 @@ def _same(left: str, right: str) -> bool:
     return len(short) >= 4 and long.startswith(short)
 
 
-def _norm(text: str) -> str:
-    return "".join(_TOKEN.findall(text.casefold()))
+def _fold(text: str) -> str:
+    stripped = unicodedata.normalize("NFKD", text.casefold())
+    return "".join(ch for ch in stripped if not unicodedata.combining(ch) and ch.isalnum())
 
 
 def _speaker_near(words: list[Word], moment: float) -> str:

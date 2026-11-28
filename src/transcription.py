@@ -270,16 +270,33 @@ def _clip(spans: list[Turn], window: tuple[float, float] | None) -> list[Turn]:
     return out
 
 
-def build_segments(
+def _release_overlap_tools(tools: OverlapTools | None) -> None:
+    """Drop separator and embedder before Whisper. Both resident OOMs a 24 GB Mac."""
+    if tools is None:
+        return
+    import gc
+
+    tools.separator = None
+    tools.embedder = None
+    gc.collect()
+    try:
+        import torch
+
+        if torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+    except Exception:
+        logger.debug("MPS cache clear skipped", exc_info=True)
+
+
+def _collect_pending(
     audio: np.ndarray,
     diar: Diarization,
     settings: Settings,
-    asr: ASR,
     *,
     tools: OverlapTools | None = None,
     window: tuple[float, float] | None = None,
-) -> list[Segment]:
-    """Speaker-tagged ASR segments: clean slices, fallback slices, separated streams."""
+) -> list[tuple[np.ndarray, Segment]]:
+    """Audio slices ready for ASR. Does not load Whisper."""
     total_s = len(audio) / SR
     pending: list[tuple[np.ndarray, Segment]] = []
 
@@ -319,6 +336,13 @@ def build_segments(
                     rank = 0 if speaker == res.lead else 1
                     pending.append((slice_of(s, e), Segment(s, e, "", speaker, True, r.group, rank)))
 
+    return pending
+
+
+def _transcribe_pending(
+    pending: list[tuple[np.ndarray, Segment]],
+    asr: ASR,
+) -> list[Segment]:
     texts = asr.transcribe([chunk for chunk, _ in pending])
     segments: list[Segment] = []
     for (_, seg), text in zip(pending, texts):
@@ -328,6 +352,20 @@ def build_segments(
     segments.sort(key=lambda seg: (seg.start, seg.rank))
     logger.info("ASR produced %d segments", len(segments))
     return segments
+
+
+def build_segments(
+    audio: np.ndarray,
+    diar: Diarization,
+    settings: Settings,
+    asr: ASR,
+    *,
+    tools: OverlapTools | None = None,
+    window: tuple[float, float] | None = None,
+) -> list[Segment]:
+    """Speaker-tagged ASR segments: clean slices, fallback slices, separated streams."""
+    pending = _collect_pending(audio, diar, settings, tools=tools, window=window)
+    return _transcribe_pending(pending, asr)
 
 
 def merge_segments(segments: list[Segment], max_gap_seconds: float = 2.0) -> list[Segment]:
@@ -385,9 +423,13 @@ def run_transcription(audio_path: Path, episode_id: str, settings: Settings | No
         tools = load_overlap_tools(settings)
 
     audio = load_audio(audio_path)
+    pending = _collect_pending(audio, diar, settings, tools=tools)
+    _release_overlap_tools(tools)
+    del tools
+
     asr = WhisperASR(settings)
     try:
-        raw = build_segments(audio, diar, settings, asr, tools=tools)
+        raw = _transcribe_pending(pending, asr)
     finally:
         asr.close()
     merged = merge_segments(raw)

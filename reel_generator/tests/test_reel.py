@@ -292,6 +292,73 @@ def test_captions_follow_words_actually_heard_and_drop_the_cut_word():
     assert captions[0].start == 10.50
 
 
+def test_mishearing_uses_corrected_spelling_even_when_the_other_turn_comes_first():
+    from reel_generator.heard import captions_from_heard
+
+    planned = [
+        Word("počkajte,", 20.0, 20.3, "Tibor"),
+        Word("však", 20.3, 20.6, "Tibor"),
+        Word("Súhlasíte", 20.0, 20.4, "Marek"),
+        Word("len", 21.6, 21.9, "Marek"),
+        Word("zachraňuje", 21.9, 22.2, "Marek"),
+        Word("tieto", 22.2, 22.5, "Marek"),
+        Word("deti?", 22.5, 22.8, "Marek"),
+    ]
+    heard = [
+        Word("len", 21.70, 21.90, ""),
+        Word("zachraňujete", 21.90, 22.80, ""),
+        Word("počkajte", 22.80, 23.10, ""),
+    ]
+    captions = captions_from_heard(planned, heard, 21.0, 30.0)
+    assert [word.text for word in captions] == [
+        "len",
+        "zachraňuje",
+        "tieto",
+        "deti?",
+        "počkajte,",
+    ]
+    rescued = next(word for word in captions if word.text == "zachraňuje")
+    assert rescued.start == 21.90
+    assert rescued.speaker == "Marek"
+
+
+def test_misheard_word_keeps_whisper_timing_and_corrected_spelling():
+    from reel_generator.heard import captions_from_heard
+
+    planned = [
+        Word("Majte", 10.0, 10.3, "Matúš"),
+        Word("trošku", 10.3, 10.6, "Matúš"),
+        Word("Boha", 10.6, 10.9, "Matúš"),
+        Word("pri", 10.9, 11.1, "Matúš"),
+        Word("sebe.", 11.1, 11.4, "Matúš"),
+    ]
+    heard = [
+        Word("Majte", 10.05, 10.35, ""),
+        Word("trošku", 10.35, 10.70, ""),
+        Word("PH", 10.70, 11.05, ""),
+        Word("pri", 11.05, 11.25, ""),
+        Word("sebe", 11.25, 11.50, ""),
+    ]
+    captions = captions_from_heard(planned, heard, 10.0, 12.0)
+    assert [word.text for word in captions] == ["Majte", "trošku", "Boha", "pri", "sebe."]
+    boha = next(word for word in captions if word.text == "Boha")
+    assert boha.start == 10.70
+    assert boha.end == 11.05
+
+
+def test_a_short_word_does_not_swallow_the_rest_of_the_line():
+    from reel_generator.heard import captions_from_heard
+
+    planned = [
+        Word("len", 10.0, 10.2, "Marek"),
+        Word("zachraňuje", 10.2, 10.5, "Marek"),
+        Word("tieto", 10.5, 10.8, "Marek"),
+    ]
+    heard = [Word("len", 10.05, 10.20, "")]
+    captions = captions_from_heard(planned, heard, 10.0, 12.0)
+    assert [word.text for word in captions] == ["len"]
+
+
 def test_words_from_transcript_offsets_both_backends():
     from reel_generator.heard import words_from_transcript
 
