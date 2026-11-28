@@ -34,6 +34,10 @@ class Settings(BaseSettings):
     # underlying HTTP client can hang indefinitely on a stalled response —
     # the process looks alive (idle socket, ~0% CPU) but never progresses.
     llm_timeout_s: float = 900.0
+    # Gemini 2.5 Pro counts thinking tokens against the output cap. Thinking
+    # stays dynamic (quality). 65536 is the 2.5 Pro output max, so a long
+    # structured reply has the full window instead of a lower client default.
+    llm_max_output_tokens: int = 65536
 
     # Fact pipeline
     # Cost fuse for the adaptive claim selection (was: a hard top-N cut).
@@ -47,6 +51,16 @@ class Settings(BaseSettings):
     # Evidence judge: audits cited pages, may downgrade unsupported verdicts.
     judge_enabled: bool = False
     judge_model: str | None = None  # None = same as gemini_model
+    # Fidelity gate: re-reads each False/Misleading against the transcript and
+    # the debate's other verdicts; downgrades verdicts that refute something
+    # the speaker did not say. Uses judge_model.
+    fidelity_enabled: bool = True
+    # Claim interpretation (Phase A2): one batched pass after selection records
+    # what each claim asserts, read from the transcript around its quote;
+    # checkers judge that reading. Uses judge_model.
+    interpretation_enabled: bool = False
+    interpretation_window: int = 6  # transcript lines before and after the quote
+    interpretation_chunk: int = 20  # claims per interpretation call
     # Fact-check manager (Phase B2): round 1 audits all checked claims;
     # further rounds re-verify only escalated (Unverified/Contested with a
     # concrete lead) claims. 0 disables the manager.
@@ -65,7 +79,7 @@ class Settings(BaseSettings):
     # Local ML
     whisper_device: str = "cpu"
     whisper_model_id: str = "kinit/whisper-large-v3-sk"
-    diarization_model_id: str = "pyannote/speaker-diarization-3.1"
+    diarization_model_id: str = "pyannote/speaker-diarization-community-1"
 
     # ASR windowing (overlapping windows + fine segment timestamps for accurate
     # speaker alignment; overlap is deduped from each window's trusted centre).
@@ -73,9 +87,14 @@ class Settings(BaseSettings):
     asr_overlap_seconds: float = 5.0
     # Turn slices transcribed per Whisper generate() batch (throughput vs memory).
     asr_batch_size: int = 4
-    # Flag a line as cross-talk when a second speaker overlaps at least this
-    # fraction of the segment's duration.
-    crosstalk_min_overlap: float = 0.35
+    # Overlap separation: two-speaker regions are split into one stream per
+    # speaker and transcribed separately. Off until the overlap gold gate passes.
+    overlap_separation_enabled: bool = False
+    overlap_min_seconds: float = 0.5
+    overlap_pad_seconds: float = 0.25
+    overlap_assign_min_sim: float = 0.3
+    enroll_max_seconds: float = 30.0
+    enroll_min_seconds: float = 3.0
 
     # Paths
     raw_dir: Path = Field(default_factory=lambda: DATA_DIR / "raw")

@@ -182,6 +182,15 @@ class ModeratorAudit(BaseModel):
     summary: str = ""
 
 
+class ClaimCategory(str, Enum):
+    """Routing category for specialist fact-checkers."""
+
+    ECONOMY_FINANCE = "economy_finance"
+    STATISTICS = "statistics"
+    HISTORY_POLITICS = "history_politics"
+    CURRENT_EVENTS = "current_events"
+
+
 class VerifiedFact(BaseModel):
     claim: str
     speaker: str
@@ -228,6 +237,19 @@ class VerifiedFact(BaseModel):
         default_factory=list,
         description="Ids of applied transcript edits on the quoted line(s).",
     )
+    interpretation: str = Field(
+        default="",
+        description="What the speaker asserted, as recorded before checking (set in code).",
+    )
+    not_asserted: list[str] = Field(
+        default_factory=list,
+        description="Readings the speaker did not make (set in code).",
+    )
+    claim_extracted: str = Field(
+        default="",
+        description="Original extracted claim text when the interpretation rewrote it (set in code).",
+    )
+    category: ClaimCategory | None = None
 
 
 class AnalysisReport(BaseModel):
@@ -288,15 +310,6 @@ class ClaimUsage(str, Enum):
     OTHER = "other"
 
 
-class ClaimCategory(str, Enum):
-    """Routing category for specialist fact-checkers."""
-
-    ECONOMY_FINANCE = "economy_finance"
-    STATISTICS = "statistics"
-    HISTORY_POLITICS = "history_politics"
-    CURRENT_EVENTS = "current_events"
-
-
 class Checkability(str, Enum):
     """Only empirical claims enter fact-checking and scoring."""
 
@@ -304,6 +317,17 @@ class Checkability(str, Enum):
     OPINION = "opinion"  # value judgement, evaluation, rhetoric
     PREDICTION = "prediction"  # about the future
     DEFINITIONAL = "definitional"  # about meaning of a term, translation, semantics
+
+
+class ReferentOrigin(str, Enum):
+    TRANSCRIPT = "transcript"
+    BRIEFING = "briefing"
+
+
+class Referent(BaseModel):
+    text: str = Field(description='The words as spoken, e.g. "my".')
+    resolved: str = Field(description="Who or what they refer to, in Slovak.")
+    origin: ReferentOrigin
 
 
 class ExtractedClaim(BaseModel):
@@ -388,10 +412,53 @@ class ExtractedClaim(BaseModel):
             "'~2026-04'; 'v roku 2014' -> '2014'). Empty if no time reference."
         ),
     )
+    claim_extracted: str = Field(
+        default="",
+        description="Set in code by the interpretation pass; leave empty.",
+    )
+    interpretation: str = Field(
+        default="",
+        description="Set in code by the interpretation pass; leave empty.",
+    )
+    not_asserted: list[str] = Field(
+        default_factory=list,
+        description="Set in code by the interpretation pass; leave empty.",
+    )
+    refutation_would_be: str = Field(
+        default="",
+        description="Set in code by the interpretation pass; leave empty.",
+    )
+    referents: list[Referent] = Field(
+        default_factory=list,
+        description="Set in code by the interpretation pass; leave empty.",
+    )
+    related_claim_ids: list[int] = Field(
+        default_factory=list,
+        description="Set in code by the interpretation pass; leave empty.",
+    )
 
 
 class ExtractedClaims(BaseModel):
     claims: list[ExtractedClaim] = Field(default_factory=list)
+
+
+class SubFactStatus(str, Enum):
+    CONFIRMED = "confirmed"  # a cited source states it
+    REFUTED = "refuted"  # a cited source explicitly states the opposite
+    DISTORTED = "distorted"  # literally true, but a cited source shows it misrepresents reality
+    NOT_FOUND = "not_found"  # no source addresses it; never evidence against the speaker
+
+
+class SubFact(BaseModel):
+    text: str = Field(description="One atomic part of the claim, in Slovak.")
+    status: SubFactStatus
+    source: str = Field(
+        default="",
+        description=(
+            "The URL (from this run's tool output) whose content gives this status. "
+            "Required for confirmed/refuted/distorted; empty for not_found."
+        ),
+    )
 
 
 class ClaimCheck(BaseModel):
@@ -399,6 +466,10 @@ class ClaimCheck(BaseModel):
     verdict: Verdict
     severity: Severity | None = None
     sources: list[str] = Field(default_factory=list)
+    subfacts: list[SubFact] = Field(
+        default_factory=list,
+        description="Atomic parts of the claim, each with its status and source.",
+    )
     intent_signals: list[str] = Field(default_factory=list)
     rationale: str = ""
 
@@ -426,9 +497,9 @@ class ManagerReview(BaseModel):
         default_factory=list,
         description="First-pass sources dropped during the audit, each with a reason.",
     )
-    subfacts: list[str] = Field(
+    subfacts: list[SubFact] = Field(
         default_factory=list,
-        description="Atomic sub-facts checked, each with its one-line result.",
+        description="Atomic sub-facts checked, each with its status and source.",
     )
     escalate: bool = Field(
         default=False,
@@ -470,6 +541,20 @@ def _resolve_redirect(url: str, timeout: float = 8.0) -> str:
         return resp.url or url
     except Exception:  # noqa: BLE001
         return url
+
+
+def _grounded_prompt(query: str, ref: str) -> str:
+    """Prompt for the grounded-search model, which never sees the claim itself."""
+    return (
+        f"Dátum debaty (referenčné 'teraz'): {ref}. Udalosti a zdroje s dátumom "
+        f"do {ref} ber ako reálne. Udalosť alebo zdroj s dátumom PO {ref} je "
+        "anachronická (vznikla až po debate): neuvádzaj ju ako zistenie.\n\n"
+        "Vráť iba zistené fakty k dotazu nižšie: čo presne uvádzajú zdroje, s "
+        "dátumom udalosti a dátumom zverejnenia. Nehodnoť žiadny výrok, nepíš "
+        "verdikt (pravdivé/nepravdivé/zavádzajúce) a nedomýšľaj, čo mohol "
+        "rečník tvrdiť — výrok nepoznáš. Ak zdroje k niečomu mlčia, napíš to.\n\n"
+        f"{query}"
+    )
 
 
 def _build_grounded_search_tool(
@@ -528,14 +613,8 @@ def _build_grounded_search_tool(
                 from datetime import date as _date
 
                 ref = (debate_date or _date.today()).isoformat()
-                dated_query = (
-                    f"Dátum debaty (referenčné 'teraz'): {ref}. Výroky rečníka "
-                    f"sa vzťahujú k tomuto dátumu. Udalosti a zdroje s dátumom do "
-                    f"{ref} ber ako reálne. Udalosť alebo zdroj s dátumom PO {ref} "
-                    "je anachronická (vznikla až po debate): NEPOUŽÍVAJ ju ako "
-                    "dôkaz a na jej základe netvrď, že výrok je nepravdivý.\n\n"
-                    f"{query}"
-                )
+                dated_query = _grounded_prompt(query, ref)
+
                 def _generate():
                     return client.models.generate_content(
                         model=settings.gemini_model,
@@ -1030,6 +1109,8 @@ def build_llm(settings: Settings):
     os.environ["VERTEXAI_LOCATION"] = settings.gcp_location
     os.environ["GOOGLE_CLOUD_PROJECT"] = settings.gcp_project_id
 
+    from src.llm import output_limit_kwargs
+
     return RateLimitRetryLLM(
         model=f"vertex_ai/{settings.gemini_model}",
         temperature=0.2,
@@ -1038,6 +1119,7 @@ def build_llm(settings: Settings):
         # Without this, a stalled Vertex response hangs the whole run forever
         # instead of raising — see _is_transient_llm_error / _retry_on_rate_limit.
         timeout=settings.llm_timeout_s,
+        **output_limit_kwargs(settings),
     )
 
 
@@ -1378,8 +1460,27 @@ def build_extract_crew(
         "extract": t_extract,
     }
 
+_READING_RULES = (
+    "READING OF THE CLAIM: a claim may carry `interpretation`, `not_asserted`, "
+    "`refutation_would_be`, `referents` and `related_claim_ids`, recorded before "
+    "any search from the transcript around the quote. Order of authority: the "
+    "`quote` is what was said; the `interpretation` is the binding reading of "
+    "the quote; `context` is only background on the debate moment. If you "
+    "believe the interpretation misreads the quote, judge the quote and say so "
+    "in the rationale. Build queries from the interpretation, the quote and "
+    "`refutation_would_be`; entities named in `referents` count as present in "
+    "the claim. Sub-facts decompose the interpretation. A `not_asserted` item "
+    "is a reading the speaker did NOT make: never test it, never mark a "
+    "sub-fact refuted or distorted because of it, and evidence against it is "
+    "unusable. False or Misleading requires evidence of the shape "
+    "`refutation_would_be` describes (same metric, period, actor and stage). "
+    "RELATED CLAIMS, when listed, are read-only context: return no verdict for "
+    "them.\n"
+)
+
 _CHECK_RULES = (
-    "When you call a search tool, build the query from the claim text, its "
+    _READING_RULES
+    + "When you call a search tool, build the query from the claim text, its "
     "verbatim quote, and its `context` field (the context tells you what the "
     "claim EXACTLY refers to — e.g. food inflation vs headline inflation). "
     "NEVER add names, people, dates or specifics that are not present in the "
@@ -1433,6 +1534,17 @@ _CHECK_RULES = (
     "the claim resembles a known past hoax — recent real events can mirror old "
     "debunked stories, so trust the dated search results over memory. If the "
     "search returned nothing usable, use Unverified, NOT False or Misleading.\n"
+    "- subfacts: split the claim into its atomic parts, each {text, status, "
+    "source}. status is one of: confirmed (a source states it), refuted (a "
+    "source explicitly states the opposite), distorted (literally true, but a "
+    "source shows it misrepresents reality), not_found (no source addresses "
+    "it). source is the URL whose content gives the status; leave it empty for "
+    "not_found. Judge each part against what the speaker actually said in the "
+    "quote, not against a stronger or different version of it. False requires "
+    "at least one refuted part, Misleading at least one refuted or distorted "
+    "part — code discards any accusation without one. A part you could not "
+    "find is not_found, never refuted: 'no record of X was found' does not "
+    "show that X did not happen.\n"
     "- severity: when verdict is False or Misleading, set trivial "
     "(minor rounding/imprecision), material (changes the argument), or "
     "fabrication (no factual basis / publicly debunked). Omit severity for "
@@ -1451,14 +1563,42 @@ _CHECK_RULES = (
 
 _CHECK_EXPECTED_OUTPUT = (
     "ClaimCheckList JSON: one ClaimCheck per claim_id with verdict, severity "
-    "(if False/Misleading), intent_signals, source URLs, and rationale."
+    "(if False/Misleading), subfacts (text, status, source), intent_signals, "
+    "source URLs, and rationale."
 )
+
+
+def _related_block(
+    claims: list[ExtractedClaim],
+    pool: list[ExtractedClaim],
+    facts_by_id: "dict[int, VerifiedFact] | None" = None,
+) -> str:
+    """Read-only block of claims related to `claims` that are not among them."""
+    own = {c.id for c in claims}
+    by_id = {c.id: c for c in pool}
+    ids = sorted({i for c in claims for i in c.related_claim_ids if i not in own and i in by_id})
+    if not ids:
+        return ""
+    rows = []
+    for i in ids:
+        rc = by_id[i]
+        row = f"- #{i} {rc.speaker}: {rc.claim}"
+        if rc.interpretation:
+            row += f"\n  výklad: {rc.interpretation}"
+        fact = (facts_by_id or {}).get(i)
+        if fact is not None:
+            sev = f" / {fact.severity.value}" if fact.severity else ""
+            row += f"\n  aktuálny verdikt: {fact.verdict.value}{sev}. {fact.rationale[:300]}"
+        rows.append(row)
+    header = "RELATED CLAIMS AND CURRENT VERDICTS" if facts_by_id is not None else "RELATED CLAIMS"
+    return f"{header} (read-only context, return no verdict for them):\n" + "\n".join(rows)
 
 
 def _check_task_description(
     header: str,
     claims: list[ExtractedClaim],
     debate_date: "date | None" = None,
+    related: str = "",
 ) -> str:
     from datetime import date as _date
 
@@ -1474,6 +1614,7 @@ def _check_task_description(
         f"{header}\n{_CHECK_RULES}\n\n"
         "CLAIMS TO VERIFY (ExtractedClaims JSON):\n"
         f"{_claims_json(claims)}"
+        + (f"\n\n{related}" if related else "")
     )
 
 
@@ -1595,6 +1736,7 @@ def build_check_crew(
     settings: Settings,
     seen_urls: set[str],
     debate_date: "date | None" = None,
+    pool: list[ExtractedClaim] | None = None,
 ):
     """Phase B: grounded checker over all claims + one specialist per category.
 
@@ -1603,6 +1745,8 @@ def build_check_crew(
     from crewai import Agent, Crew, Process, Task
 
     from src.tools_susr import build_susr_data_tool
+
+    pool = pool or claims
 
     llm = build_llm(settings)
     grounded_tool = _build_grounded_search_tool(
@@ -1645,6 +1789,7 @@ def build_check_crew(
             "disinfo/gray-zone sites as proof.",
             claims,
             debate_date,
+            related=_related_block(claims, pool),
         ),
         expected_output=_CHECK_EXPECTED_OUTPUT,
         agent=grounded_checker,
@@ -1677,7 +1822,7 @@ def build_check_crew(
         )
         task = Task(
             description=_check_task_description(
-                spec["header"], cat_claims, debate_date
+                spec["header"], cat_claims, debate_date, related=_related_block(cat_claims, pool)
             ),
             expected_output=_CHECK_EXPECTED_OUTPUT,
             agent=agent,
@@ -1714,8 +1859,9 @@ _MANAGER_RULES = (
     "metric, period, territory — see METRIC FIDELITY below). Remove "
     "off-topic sources.\n"
     "2) SUB-FACT DECOMPOSITION — split compound claims into atomic sub-facts "
-    "and list them in `subfacts` with a one-line result each ('confirmed by "
-    "<url>', 'refuted by <url>', 'no evidence found'). For every sub-fact "
+    "and list them in `subfacts`, each {text, status, source} with status "
+    "confirmed / refuted / distorted / not_found and the URL that gives it "
+    "(empty for not_found). For every sub-fact "
     "lacking evidence run targeted searches (susr_data_search for statistics, "
     "sk_source_search / vertex_grounded_search otherwise) with a QUERY BUILT "
     "ONLY from the claim/quote/context — never inject entities from memory.\n"
@@ -1728,11 +1874,18 @@ _MANAGER_RULES = (
     "pass (below). Downgrading to Unverified is always allowed and is the "
     "correct move when the audit destroyed the supporting evidence. A "
     "False/Misleading verdict still REQUIRES at least one surviving source "
-    "that contradicts the claim as a whole.\n"
+    "that contradicts the claim as a whole, recorded as a refuted (or, for "
+    "Misleading, distorted) sub-fact. Failing to find a record, vote, quote or "
+    "figure is not_found — it never turns Unverified into False or "
+    "Misleading.\n"
     "5) ESCALATE — set escalate=true ONLY if the claim ends Unverified or "
     "Contested AND you found a concrete lead (a named dataset, register, or "
     "event) that one more focused round could confirm. Mention the lead in "
     "the rationale. Otherwise escalate=false.\n\n"
+    "6) CONSISTENCY — RELATED CLAIMS AND CURRENT VERDICTS, when listed, are "
+    "this debate's verdicts on other claims about the same fact. If your "
+    "verdict contradicts one of them, reconcile the two or explain the "
+    "difference in the rationale. Return no ManagerReview for them.\n\n"
     "sources: the FINAL list for the claim — only URLs that appeared in THIS "
     "run's tool output (search results or a fetch_page OK). Never write a URL "
     "from memory.\n\n"
@@ -1747,6 +1900,7 @@ def build_manager_crew(
     seen_urls: set[str],
     debate_date: "date | None" = None,
     round_no: int = 1,
+    related: str = "",
 ):
     """Phase B2: agentic fact-check manager — audits sources, hunts sub-facts.
 
@@ -1799,11 +1953,13 @@ def build_manager_crew(
             )
             + "\n\nFIRST-PASS RESULTS (verdict, sources, rationale per claim_id):\n"
             + prelim_facts_json
+            + (f"\n\n{related}" if related else "")
         ),
         expected_output=(
             "ManagerReviewList JSON: one ManagerReview per claim_id with final "
             "verdict, severity (if False/Misleading), final sources, "
-            "removed_sources (each with reason), subfacts, escalate, rationale."
+            "removed_sources (each with reason), subfacts (text, status, "
+            "source), escalate, rationale."
         ),
         agent=manager,
         output_pydantic=ManagerReviewList,
@@ -1884,6 +2040,95 @@ def build_critic_crew(
     return crew
 
 
+def check_claims(
+    claims: list[ExtractedClaim],
+    settings: Settings,
+    debate_date: "date | None" = None,
+    *,
+    pool: list[ExtractedClaim] | None = None,
+    pool_facts: "dict[int, VerifiedFact] | None" = None,
+) -> tuple[list[VerifiedFact], set[str], list[str]]:
+    """Phase B + B2: grounded checker and specialists, reconcile, manager rounds.
+
+    `pool` holds every claim that related_claim_ids may point to (default:
+    `claims`); `pool_facts` holds verdicts for pool claims not checked here.
+    Returns one fact per claim in claim order, the provenance URLs, and notes.
+    """
+    from src.reconcile import (
+        apply_manager_reviews,
+        merge_checklists,
+        parse_task_output,
+        prelim_facts_json,
+        reconcile_checks,
+    )
+
+    seen_urls: set[str] = set()
+    if not claims:
+        return [], seen_urls, []
+    pool = pool or claims
+
+    b_result, b_tasks = kickoff_with_retry(
+        lambda: build_check_crew(claims, settings, seen_urls, debate_date=debate_date, pool=pool),
+        "check",
+    )
+    TRACKER.add_crew("analysis_check", b_result)
+    grounded = parse_task_output(b_tasks["grounded"], ClaimCheckList)
+    specialist_checks = merge_checklists(
+        [parse_task_output(t, ClaimCheckList) for t in b_tasks["specialists"]]
+    )
+    facts, notes = reconcile_checks(
+        ExtractedClaims(claims=claims), grounded, specialist_checks, seen_urls
+    )
+    logger.info(
+        "Reconciled %d facts from extract=%d grounded=%d specialists=%d (seen_urls=%d)",
+        len(facts),
+        len(claims),
+        len(grounded.checks) if grounded else 0,
+        len(specialist_checks.checks) if specialist_checks else 0,
+        len(seen_urls),
+    )
+
+    # Phase B2: cyclic fact-check manager — audits first-pass sources
+    # (existence, date, relevance), hunts missing sub-facts, and re-verifies
+    # weakly supported verdicts. Escalated claims get another focused round.
+    if facts and settings.factcheck_manager_rounds > 0:
+        # reconcile_checks emits one fact per claim, in claim order.
+        facts_by_id = {c.id: f for c, f in zip(claims, facts)}
+        claim_by_id = {c.id: c for c in claims}
+        review_ids = [c.id for c in claims]
+        for round_no in range(1, settings.factcheck_manager_rounds + 1):
+            round_claims = [claim_by_id[i] for i in review_ids]
+            related = _related_block(round_claims, pool, {**(pool_facts or {}), **facts_by_id})
+            m_result, m_task = kickoff_with_retry(
+                lambda: build_manager_crew(
+                    round_claims,
+                    prelim_facts_json(round_claims, facts_by_id),
+                    settings,
+                    seen_urls,
+                    debate_date=debate_date,
+                    round_no=round_no,
+                    related=related,
+                ),
+                f"manager r{round_no}",
+            )
+            TRACKER.add_crew(f"analysis_manager_r{round_no}", m_result)
+            reviews = parse_task_output(m_task, ManagerReviewList)
+            escalated, m_notes = apply_manager_reviews(
+                round_claims, facts_by_id, reviews, seen_urls
+            )
+            notes.extend(f"[round {round_no}] {n}" for n in m_notes)
+            logger.info(
+                "Manager round %d: reviewed %d claims, escalated %d",
+                round_no,
+                len(round_claims),
+                len(escalated),
+            )
+            review_ids = escalated
+            if not review_ids:
+                break
+    return facts, seen_urls, notes
+
+
 def run_analysis(
     transcript: str,
     settings: Settings | None = None,
@@ -1894,7 +2139,7 @@ def run_analysis(
     """Map speakers, correct the transcript by audited edits, then analyze.
 
     Phases: 0) briefing -> speaker map -> edit-based correction -> A) behavioral/
-    moderator/extraction + question audit -> selection -> B) grounded checker +
+    moderator/extraction + question audit -> selection -> A2) interpretation -> B) grounded checker +
     specialists -> B2) manager -> C) critic -> deterministic reconcile, validation,
     accusation guard, claim funnel. Returns (report, corrected).
     """
@@ -1903,7 +2148,8 @@ def run_analysis(
         raise RuntimeError("GCP_PROJECT_ID is not configured")
 
     from src.correction import correct_transcript_edits, default_correction_llm
-    from src.reconcile import merge_checklists, parse_task_output, reconcile_checks
+    from src.interpretation import clear_interpretation, run_interpretation
+    from src.reconcile import parse_task_output
     from src.speakers import CLIP_NAME, apply_speaker_map, default_speaker_llm, map_speakers
     from src.transcript_lines import parse_lines
 
@@ -1992,8 +2238,20 @@ def run_analysis(
         lambda: _extract_standalone(working, settings, debate_date, briefing_text),
     )
     pipeline_notes.extend(retry_notes)
+    if extracted:
+        # The extractor sees these fields in its schema; only code may fill them.
+        clear_interpretation(extracted.claims)
     behavioral_raw = getattr(a_tasks["behavioral"].output, "raw", "") or ""
     moderator_raw = getattr(a_tasks["moderator"].output, "raw", "") or ""
+    from src.schema_repair import (
+        coerce_behavioral,
+        coerce_moderator,
+        for_critic,
+        restore_empty_sections,
+    )
+
+    behavioral_for_critic, behavioral_fixed = for_critic(behavioral_raw, coerce_behavioral)
+    moderator_for_critic, moderator_fixed = for_critic(moderator_raw, coerce_moderator)
 
     from src.questions import default_question_llm, run_question_audit
 
@@ -2027,26 +2285,22 @@ def run_analysis(
     else:
         pipeline_notes.append("Extraction produced no claims; facts will be empty.")
 
-    # Phase B: grounded checker (all claims) + per-category specialists.
-    seen_urls: set[str] = set()
-    grounded = None
-    specialist_checks = None
-    if kept_claims:
-        b_result, b_tasks = kickoff_with_retry(
-            lambda: build_check_crew(
-                kept_claims, settings, seen_urls, debate_date=debate_date
-            ),
-            "check",
+    # Phase A2: record what each selected claim asserts before any search.
+    pipeline_notes.extend(
+        run_interpretation(
+            kept_claims, working_lines, settings, briefing=briefing, debate_date=debate_date
         )
-        TRACKER.add_crew("analysis_check", b_result)
-        grounded = parse_task_output(b_tasks["grounded"], ClaimCheckList)
-        specialist_checks = merge_checklists(
-            [parse_task_output(t, ClaimCheckList) for t in b_tasks["specialists"]]
-        )
+    )
+
+    # Phase B + B2: grounded checker, specialists, reconcile, manager rounds.
+    facts, seen_urls, check_notes = check_claims(kept_claims, settings, debate_date)
 
     # Phase C: critic review of behavioral/moderator sections.
     c_result, _ = kickoff_with_retry(
-        lambda: (build_critic_crew(working, behavioral_raw, moderator_raw, settings), None),
+        lambda: (
+            build_critic_crew(working, behavioral_for_critic, moderator_for_critic, settings),
+            None,
+        ),
         "critic",
     )
     TRACKER.add_crew("analysis_critic", c_result)
@@ -2063,50 +2317,11 @@ def run_analysis(
                 summary=raw[:4000], critic_notes=["Unstructured model output"]
             )
 
-    kept_extracted = ExtractedClaims(claims=kept_claims)
-    facts, reconcile_notes = reconcile_checks(
-        kept_extracted, grounded, specialist_checks, seen_urls
-    )
-
-    # Phase B2: cyclic fact-check manager — audits first-pass sources
-    # (existence, date, relevance), hunts missing sub-facts, and re-verifies
-    # weakly supported verdicts. Escalated claims get another focused round.
-    manager_notes: list[str] = []
-    if facts and settings.factcheck_manager_rounds > 0:
-        from src.reconcile import apply_manager_reviews, prelim_facts_json
-
-        # reconcile_checks emits one fact per claim, in claim order.
-        facts_by_id = {c.id: f for c, f in zip(kept_claims, facts)}
-        claim_by_id = {c.id: c for c in kept_claims}
-        review_ids = [c.id for c in kept_claims]
-        for round_no in range(1, settings.factcheck_manager_rounds + 1):
-            round_claims = [claim_by_id[i] for i in review_ids]
-            m_result, m_task = kickoff_with_retry(
-                lambda: build_manager_crew(
-                    round_claims,
-                    prelim_facts_json(round_claims, facts_by_id),
-                    settings,
-                    seen_urls,
-                    debate_date=debate_date,
-                    round_no=round_no,
-                ),
-                f"manager r{round_no}",
-            )
-            TRACKER.add_crew(f"analysis_manager_r{round_no}", m_result)
-            reviews = parse_task_output(m_task, ManagerReviewList)
-            escalated, m_notes = apply_manager_reviews(
-                round_claims, facts_by_id, reviews, seen_urls
-            )
-            manager_notes.extend(f"[round {round_no}] {n}" for n in m_notes)
-            logger.info(
-                "Manager round %d: reviewed %d claims, escalated %d",
-                round_no,
-                len(round_claims),
-                len(escalated),
-            )
-            review_ids = escalated
-            if not review_ids:
-                break
+    repair_notes = restore_empty_sections(report, behavioral_fixed, moderator_fixed)
+    for note in repair_notes:
+        logger.info(note)
+    if repair_notes:
+        report.critic_notes = [*report.critic_notes, *repair_notes]
 
     # Code-owned report sections: the LLM sees these fields in the output
     # schema, so they are always overwritten here, even when empty.
@@ -2126,17 +2341,9 @@ def run_analysis(
             [q for q in question_audit if q.addressee == s.speaker]
         )
 
-    notes = [*pipeline_notes, *reconcile_notes, *manager_notes]
+    notes = [*pipeline_notes, *check_notes]
     if notes:
         report.critic_notes = [*report.critic_notes, *notes]
-    logger.info(
-        "Reconciled %d facts from extract=%s grounded=%s specialists=%s (seen_urls=%d)",
-        len(facts),
-        len(kept_claims),
-        len(grounded.checks) if grounded else 0,
-        len(specialist_checks.checks) if specialist_checks else 0,
-        len(seen_urls),
-    )
 
     # Deterministic moderator metrics: time shares (word counts) and an
     # interruption proxy computed from the transcript beat LLM estimates.
@@ -2152,6 +2359,14 @@ def run_analysis(
     from src.selection import build_claim_funnel
     from src.validation import enforce_accusation_support, name_words, validate_report
 
+    # WORKAROUND: delete with src/packed_quotes.py. One packed "citation | citation"
+    # string counts as one foul. Remove once the producer emits one citation per item.
+    from src.packed_quotes import split_packed_quotes
+
+    packed = split_packed_quotes(report)
+    if packed:
+        logger.info("Split %d packed quote joins into separate list items", packed)
+
     report = validate_report(report, working, allowed_urls=seen_urls)
     # Speakers are already canonical here, which the guard needs: it matches
     # a fact's speaker against the transcript line labels exactly.
@@ -2163,6 +2378,13 @@ def run_analysis(
         risky_words=name_words(_allowed_names(smap, briefing)),
     )
     report.critic_notes = [*report.critic_notes, *accusation_notes]
+    if settings.fidelity_enabled:
+        from src.fidelity import audit_accusations, default_fidelity_llm
+
+        fidelity_notes = audit_accusations(
+            report.facts, working_lines, llm=default_fidelity_llm(settings)
+        )
+        report.critic_notes = [*report.critic_notes, *fidelity_notes]
     report.claim_funnel = build_claim_funnel(
         extracted.claims if extracted else [], kept_claims, report.facts, guest_names
     )

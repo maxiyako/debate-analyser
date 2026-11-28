@@ -31,6 +31,15 @@ def _client(settings: Settings) -> tuple[Any, Any]:
     return client, types
 
 
+def output_limit_kwargs(settings: Settings) -> dict[str, Any]:
+    """LiteLLM kwargs: raise the output ceiling, leave thinking dynamic.
+
+    CrewAI forwards ``max_tokens`` on the completion call. No thinking budget
+    is sent, so Gemini 2.5 Pro keeps its automatic budget.
+    """
+    return {"max_tokens": settings.llm_max_output_tokens}
+
+
 def generate_json(
     prompt: str,
     schema: type[T],
@@ -53,6 +62,7 @@ def generate_json(
                 temperature=temperature,
                 response_mime_type="application/json",
                 response_schema=schema,
+                max_output_tokens=settings.llm_max_output_tokens,
             ),
         )
 
