@@ -153,6 +153,7 @@ def test_transcript_speaker_stats_words_and_interruptions() -> None:
     key_a = "a"
     assert stats[key_a].words == 4 + 3
     assert stats["b"].interruptions_caused == 1
+    assert stats["b"].floor_takeovers == 0
 
 
 def test_single_true_claim_is_not_perfect_truthfulness() -> None:
@@ -566,3 +567,50 @@ def test_overlap_region_two_entrants_words_summed() -> None:
 def test_debate_lines_drop_recap() -> None:
     lines = debate_lines("A [00:10]: zostrih\nA [02:00]: jedna dva tri\n", "01:58")
     assert [ln.ts for ln in lines] == ["02:00"]
+
+
+def test_overlap_mode_counts_entries_and_takeovers() -> None:
+    transcript = (
+        "Hosť [00:00]: Rozpočet je v poriadku a deficit klesá.\n"
+        "Moderátor [00:05]: (cez seba) Ale to nie je pravda.\n"
+        "Moderátor [00:07]: Pýtam sa vás na dlh.\n"
+    )
+    stats = transcript_speaker_stats(transcript)
+    assert stats["moderátor"].interruptions_caused == 1
+    assert stats["moderátor"].floor_takeovers == 1
+    assert stats["hosť"].interruptions_caused == 0
+
+
+def test_overlap_mode_replaces_punctuation_proxy() -> None:
+    # 2 of 4 lines punctuated: the proxy would count B and A once each.
+    transcript = (
+        "A [00:00]: Rozpočet je v poriadku a deficit\n"
+        "B [00:03]: (cez seba) áno\n"
+        "A [00:05]: klesá, to je fakt.\n"
+        "B [00:08]: Nie je to pravda.\n"
+    )
+    stats = transcript_speaker_stats(transcript)
+    assert stats["a"].interruptions_caused == 0
+    assert stats["b"].interruptions_caused == 0
+    assert stats["b"].floor_takeovers == 0
+
+
+def test_overlap_mode_ignores_regions_before_debate_start() -> None:
+    transcript = (
+        "Hosť [00:00]: Rozpočet je v poriadku.\n"
+        "Moderátor [00:05]: (cez seba) Ale to nie je pravda.\n"
+        "Hosť [02:00]: Dlh klesá.\n"
+    )
+    stats = transcript_speaker_stats(transcript, debate_start="01:00")
+    assert "moderátor" not in stats
+
+
+def test_scoreboard_copies_floor_takeovers() -> None:
+    transcript = (
+        "A [00:00]: " + "slovo " * 600 + "\n"
+        "B [00:10]: (cez seba) To vôbec nie je pravda.\n"
+        "B [00:12]: " + "slovo " * 600 + "\n"
+    )
+    verdict = score_report(_report(["A", "B"]), transcript=transcript)
+    row = _row(verdict, "B")
+    assert (row.interruptions_caused, row.floor_takeovers) == (1, 1)

@@ -119,6 +119,7 @@ class SpeakerScore(BaseModel):
     substantive_turns: int = 0
     interjections: int = 0
     interruptions_caused: int = 0
+    floor_takeovers: int = 0
     questions_received: int = 0
     challenging_questions: int = 0
     questions_dodged: int = 0
@@ -185,6 +186,7 @@ class SpeakerStats(BaseModel):
     substantive_turns: int = 0
     interjections: int = 0
     interruptions_caused: int = 0
+    floor_takeovers: int = 0
 
 
 def _close_turn(row: SpeakerStats | None, words: int) -> None:
@@ -258,22 +260,27 @@ def overlap_entries(lines: list[Line]) -> list[OverlapEntry]:
 def transcript_speaker_stats(
     transcript: str, debate_start: str | None = None
 ) -> dict[str, SpeakerStats]:
-    """Word/turn counts + interruption proxy per speaker key, from the transcript.
+    """Word/turn counts + interruptions per speaker key, from the transcript.
 
     Lines before `debate_start` (the opening recap) are ignored. Cross-talk
     markers are not counted as words.
 
-    Interruption proxy: speaker B starts a turn while A's previous line did not
-    end with terminal punctuation (cut-off mid-sentence). Only counted when the
-    transcript is reliably punctuated (most lines end with punctuation),
-    otherwise ASR noise would inflate it.
+    Overlap mode (any line has a cross-talk marker): interruptions are the
+    speaker's `overlap_entries`; floor takeovers are those where the speaker
+    has the next clean line.
+
+    Punctuation mode (no markers): speaker B starts a turn while A's previous
+    line did not end with terminal punctuation (cut-off mid-sentence). Only
+    counted when the transcript is reliably punctuated (most lines end with
+    punctuation), otherwise ASR noise would inflate it.
     """
     lines = debate_lines(transcript, debate_start)
     if not lines:
         return {}
+    overlap = any(ln.crosstalk for ln in lines)
     texts = [strip_markers(ln.text) for ln in lines]
     punctuated = sum(1 for t in texts if t.endswith(_TERMINAL_PUNCT))
-    punct_reliable = punctuated / len(lines) >= 0.5
+    punct_reliable = not overlap and punctuated / len(lines) >= 0.5
 
     stats: dict[str, SpeakerStats] = {}
     prev_key: str | None = None
@@ -301,6 +308,11 @@ def transcript_speaker_stats(
         turn_words += words
         prev_key, prev_text = key, text
     _close_turn(turn_row, turn_words)
+    if overlap:
+        for entry in overlap_entries(lines):
+            row = stats[_speaker_key(entry.entrant)]
+            row.interruptions_caused += 1
+            row.floor_takeovers += int(entry.took_floor)
     return stats
 
 
@@ -439,6 +451,7 @@ def score_report(
         row.substantive_turns += st.substantive_turns
         row.interjections += st.interjections
         row.interruptions_caused += st.interruptions_caused
+        row.floor_takeovers += st.floor_takeovers
     guest_words = sum(r.words for r in speakers.values())
     for row in speakers.values():
         if guest_words:
