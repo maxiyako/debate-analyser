@@ -8,6 +8,11 @@ change lands, and scores every later run against it.
     python -m src.eval guard-replay --only 617000
 
 Re-runs the attribution guard on stored reports without any LLM call.
+
+    python -m src.eval questions-replay --only d9OlQlzRbf4 --runs 3
+
+Re-runs the question audit with ask extraction (live LLM) on a stored
+corrected transcript and prints per-guest counts and changed items.
 """
 
 from __future__ import annotations
@@ -471,6 +476,77 @@ def guard_replay(ep: str, reports_dir: Path, transcripts_dir: Path) -> dict:
     }
 
 
+def _question_brief(item) -> dict | None:
+    if item is None:
+        return None
+    return {
+        "kind": item.kind.value if item.kind else None,
+        "outcome": item.outcome.value if item.outcome else None,
+        "question": item.question[:120],
+    }
+
+
+def questions_replay(
+    ep: str,
+    reports_dir: Path,
+    transcripts_dir: Path,
+    *,
+    llm: Callable,
+    extract_llm: Callable,
+    batch: int,
+    runs: int = 1,
+) -> dict:
+    """Run the question audit with extraction on a stored corrected transcript and
+    speaker map; compare it with the stored audit."""
+    from src.questions import question_balance_finding, question_counts, run_question_audit
+    from src.report_models import QuestionItem, SpeakerMap
+    from src.transcript_lines import parse_lines, ts_seconds
+
+    payload = json.loads((reports_dir / f"{ep}.json").read_text(encoding="utf-8"))
+    smap = SpeakerMap.model_validate(payload["speaker_map"])
+    lines = parse_lines((transcripts_dir / f"{ep}.corrected.txt").read_text(encoding="utf-8"))
+    stored = [QuestionItem.model_validate(q) for q in payload.get("question_audit") or []]
+    guests = smap.guests()
+
+    def per_guest(items: list[QuestionItem]) -> dict[str, dict[str, int]]:
+        return {g: question_counts([i for i in items if i.addressee == g]) for g in guests}
+
+    old = {(i.addressee, i.timestamp): i for i in stored}
+    out_runs = []
+    for r in range(runs):
+        items, notes = run_question_audit(
+            lines, smap, llm=llm, extract_llm=extract_llm, extract_batch=batch
+        )
+        new = {(i.addressee, i.timestamp): i for i in items}
+        diff = []
+        for key in sorted(old.keys() | new.keys(), key=lambda k: (ts_seconds(k[1]), k[0])):
+            a, b = _question_brief(old.get(key)), _question_brief(new.get(key))
+            if a is None or b is None or (a["kind"], a["outcome"]) != (b["kind"], b["outcome"]):
+                diff.append({"addressee": key[0], "timestamp": key[1], "stored": a, "replayed": b})
+        out_runs.append(
+            {
+                "run": r + 1,
+                "counts": per_guest(items),
+                "balance": question_balance_finding(items, guests),
+                "diff": diff,
+                "items": [i.model_dump(mode="json") for i in items],
+                "notes": notes,
+            }
+        )
+    spread = {
+        g: max(x["counts"][g]["challenging"] for x in out_runs)
+        - min(x["counts"][g]["challenging"] for x in out_runs)
+        for g in guests
+    }
+    return {
+        "episode": ep,
+        "stored_counts": per_guest(stored),
+        "stored_balance": question_balance_finding(stored, guests),
+        "runs": out_runs,
+        "spread": spread,
+    }
+
+
 @click.group()
 def cli() -> None:
     """Evaluation tools."""
@@ -765,6 +841,59 @@ def guard_replay_cmd(reports_dir: Path, transcripts_dir: Path, out_path: Path, o
             click.echo(f"  TRUE -> Unverified #{t['index']} ({t['reason']}): {t['claim'][:80]}")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+    click.echo(f"Written: {out_path}")
+
+
+@cli.command("questions-replay")
+@click.option("--only", multiple=True, required=True, help="Episode id(s).")
+@click.option("--runs", default=1, type=int, help="Repeat the audit to expose variance.")
+@click.option("--reports", "reports_dir", type=click.Path(path_type=Path, exists=True), default=Path("data/reports"))
+@click.option("--transcripts", "transcripts_dir", type=click.Path(path_type=Path, exists=True), default=Path("data/transcripts"))
+@click.option("--out", "out_path", type=click.Path(path_type=Path), default=Path("data/eval/questions_replay.json"))
+def questions_replay_cmd(
+    only: tuple[str, ...], runs: int, reports_dir: Path, transcripts_dir: Path, out_path: Path
+) -> None:
+    """Re-run the question audit with extraction on stored transcripts (live LLM)."""
+    from config import get_settings
+    from src.costs import TRACKER
+    from src.questions import default_extract_llm, default_question_llm
+
+    settings = get_settings()
+    TRACKER.reset()
+    results = []
+    for ep in only:
+        res = questions_replay(
+            ep,
+            reports_dir,
+            transcripts_dir,
+            llm=default_question_llm(settings),
+            extract_llm=default_extract_llm(settings),
+            batch=settings.question_extract_batch,
+            runs=runs,
+        )
+        results.append(res)
+        click.echo(f"== {ep}")
+        cols = ("received", "challenging", "dodged", "partial", "interrupted")
+        click.echo(f"  {'guest':<26}{'run':<8}" + "".join(f"{c:>13}" for c in cols))
+        for g, row in res["stored_counts"].items():
+            click.echo(f"  {g:<26}{'stored':<8}" + "".join(f"{row[c]:>13}" for c in cols))
+            for x in res["runs"]:
+                row = x["counts"][g]
+                click.echo(f"  {g:<26}{x['run']:<8}" + "".join(f"{row[c]:>13}" for c in cols))
+        click.echo(f"  balance stored: {res['stored_balance'] or '-'}")
+        for x in res["runs"]:
+            click.echo(f"  balance run {x['run']}: {x['balance'] or '-'}")
+        if runs > 1:
+            click.echo("  challenging spread: " + ", ".join(f"{g}: {n}" for g, n in res["spread"].items()))
+        for d in res["runs"][0]["diff"]:
+            a, b = d["stored"], d["replayed"]
+            was = f"{a['kind']}/{a['outcome']}" if a else "absent"
+            now = f"{b['kind']}/{b['outcome']}" if b else "absent"
+            text = (b or a)["question"][:80]
+            click.echo(f"  [{d['timestamp']}] {d['addressee']}: {was} -> {now}  {text}")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+    click.echo(TRACKER.summary(settings.judge_model or settings.gemini_model))
     click.echo(f"Written: {out_path}")
 
 
