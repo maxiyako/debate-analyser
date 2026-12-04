@@ -2265,6 +2265,19 @@ def run_analysis(
     if extracted:
         # The extractor sees these fields in its schema; only code may fill them.
         clear_interpretation(extracted.claims)
+    grounded_claims: list[ExtractedClaim] = []
+    if extracted and extracted.claims:
+        from src.grounding import default_requote_llm, ground_claims
+        from src.speakers import canonical_speaker
+
+        roster = [e.name for e in smap.entries]
+        for c in extracted.claims:
+            # Grounding matches the claim's speaker against line labels exactly.
+            c.speaker = canonical_speaker(c.speaker, roster) or c.speaker
+        grounded_claims, grounding_notes = ground_claims(
+            extracted.claims, working_lines, requote_llm=default_requote_llm(settings)
+        )
+        pipeline_notes.extend(grounding_notes)
     behavioral_raw = getattr(a_tasks["behavioral"].output, "raw", "") or ""
     moderator_raw = getattr(a_tasks["moderator"].output, "raw", "") or ""
     from src.schema_repair import (
@@ -2287,25 +2300,30 @@ def run_analysis(
     # Claim selection (deterministic, in code): consequence-based when a briefing
     # exists, otherwise the legacy salience top-N.
     kept_claims: list[ExtractedClaim] = []
-    if extracted and extracted.claims:
+    if grounded_claims:
         if briefing is not None:
             from src.selection import select_claims
 
             kept_claims, cap_notes = select_claims(
-                extracted.claims,
+                grounded_claims,
                 threshold=settings.consequence_threshold,
                 floor_per_speaker=settings.claims_floor_per_speaker,
                 fuse=settings.max_claims,
             )
         else:
-            kept_claims, cap_notes = select_top_claims(extracted, min(settings.max_claims, 30))
+            kept_claims, cap_notes = select_top_claims(
+                ExtractedClaims(claims=grounded_claims), min(settings.max_claims, 30)
+            )
         pipeline_notes.extend(cap_notes)
         logger.info(
-            "Extracted %d claims, keeping %d (max_claims=%d)",
+            "Extracted %d claims, grounded %d, keeping %d (max_claims=%d)",
             len(extracted.claims),
+            len(grounded_claims),
             len(kept_claims),
             settings.max_claims,
         )
+    elif extracted and extracted.claims:
+        pipeline_notes.append("Quote grounding removed every extracted claim; facts will be empty.")
     else:
         pipeline_notes.append("Extraction produced no claims; facts will be empty.")
 
@@ -2381,7 +2399,7 @@ def run_analysis(
         report.moderator_audit.findings.append(balance)
 
     from src.selection import build_claim_funnel
-    from src.validation import enforce_accusation_support, name_words, validate_report
+    from src.validation import enforce_attribution, name_words, validate_report
 
     # WORKAROUND: delete with src/packed_quotes.py. One packed "citation | citation"
     # string counts as one foul. Remove once the producer emits one citation per item.
@@ -2391,17 +2409,17 @@ def run_analysis(
     if packed:
         logger.info("Split %d packed quote joins into separate list items", packed)
 
-    report = validate_report(report, working, allowed_urls=seen_urls)
+    report = validate_report(report, working, lines=working_lines, allowed_urls=seen_urls)
     # Speakers are already canonical here, which the guard needs: it matches
     # a fact's speaker against the transcript line labels exactly.
-    accusation_notes = enforce_accusation_support(
+    attribution_notes = enforce_attribution(
         report.facts,
         working_lines,
         parse_lines(named),
         outcome.log,
         risky_words=name_words(_allowed_names(smap, briefing)),
     )
-    report.critic_notes = [*report.critic_notes, *accusation_notes]
+    report.critic_notes = [*report.critic_notes, *attribution_notes]
     if settings.fidelity_enabled:
         from src.fidelity import audit_accusations, default_fidelity_llm
 

@@ -178,3 +178,18 @@ def test_run_analysis_takes_the_roster_and_has_no_llm_rewrite() -> None:
 def test_cli_has_guests_and_moderator_options() -> None:
     opts = {p.name for p in _main().main.params}
     assert {"guests", "moderator", "debate_date", "url"} <= opts
+
+
+def test_run_analysis_grounds_claims_before_selection_and_guards_every_verdict() -> None:
+    import inspect
+
+    from src import agents
+
+    source = inspect.getsource(agents.run_analysis)
+    grounding = source.index("ground_claims(")
+    assert grounding < source.index("select_claims(")
+    assert grounding < source.index("select_top_claims(")
+    assert source.index("canonical_speaker(c.speaker, roster)") < grounding
+    assert "validate_report(report, working, lines=working_lines" in source
+    assert "enforce_attribution(" in source
+    assert "enforce_accusation_support" not in source
