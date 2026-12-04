@@ -18,7 +18,7 @@ from src.briefing import DebateBriefing, EntityEntry, GlossaryEntry, Participant
 from src.report_models import SpeakerMap, SpeakerMapEntry, SpeakerRole
 from src.scoring import DebateVerdict
 from src.transcript_lines import parse_lines
-from src.validation import enforce_accusation_support
+from src.validation import enforce_attribution
 
 LINE = "Erik Tomáš [00:10]: Minuli sme na to tristo miliónov eur z rozpočtu.\n"
 QUOTE = "Minuli sme na to tristo miliónov eur z rozpočtu."
@@ -96,7 +96,7 @@ def _accusation() -> VerifiedFact:
 def test_accusation_guard_needs_canonical_speakers_first() -> None:
     """The guard matches `ln.speaker == fact.speaker`, so canonicalization must run before it."""
     raw_fact = _accusation()
-    enforce_accusation_support(
+    enforce_attribution(
         [raw_fact], parse_lines(LINE), parse_lines(LINE), []
     )
     assert raw_fact.verdict == Verdict.UNVERIFIED
@@ -104,7 +104,7 @@ def test_accusation_guard_needs_canonical_speakers_first() -> None:
 
     report = AnalysisReport(facts=[_accusation()])
     _canonicalize_speakers(report, ["Erik Tomáš"])
-    enforce_accusation_support(
+    enforce_attribution(
         report.facts, parse_lines(LINE), parse_lines(LINE), []
     )
     assert report.facts[0].verdict == Verdict.FALSE

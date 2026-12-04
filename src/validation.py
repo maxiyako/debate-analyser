@@ -22,11 +22,11 @@ from collections import Counter
 from typing import Callable
 
 from src.agents import AnalysisReport, Verdict, VerifiedFact
-from src.correction import negation_flip, number_tokens
+from src.correction import negation_flip, number_tokens, spans_overlap
 from src.grounding import ELLIPSIS_RE as _ELLIPSIS_RE
-from src.grounding import MIN_QUOTE_LEN, ground_quote
+from src.grounding import MIN_QUOTE_LEN, Grounding, ground_quote
 from src.report_models import EditResult, EditType
-from src.transcript_lines import Line, parse_lines
+from src.transcript_lines import Line, parse_lines, speaker_runs, strip_markers
 
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
 _QUOTE_RE = re.compile(r"[\"'„“”‚‘’«»]([^\"'„“”‚‘’«»]{6,})[\"'„“”‚‘’«»]")
@@ -71,7 +71,6 @@ _UA_HEADERS = {
 DEFAULT_MIN_RATIO = 0.6
 URL_CHECK_TIMEOUT = 6.0
 RAW_MIN_SIMILARITY = 0.85
-_ACCUSATION = (Verdict.FALSE, Verdict.MISLEADING)
 
 
 def normalize(text: str) -> str:
@@ -356,13 +355,16 @@ def validate_report(
     return report
 
 
-def best_window(quote: str, text: str) -> tuple[float, str]:
-    """Most similar run of words in `text`, as long as the quote (ratio, original words)."""
+def best_window(quote: str, text: str, size: int | None = None) -> tuple[float, str]:
+    """Most similar run of words in `text`, as long as the quote (ratio, original words).
+
+    `size` sets the window length in whitespace tokens of `text` instead.
+    """
     q = normalize(quote)
     toks = (text or "").split()
     if not q or not toks:
         return 0.0, ""
-    n = len(q.split())
+    n = size or len(q.split())
     norm = [normalize(t) for t in toks]
     q_chars = Counter(q)
     # Upper bound on the ratio of every window (SequenceMatcher.quick_ratio logic,
@@ -389,9 +391,17 @@ def best_window(quote: str, text: str) -> tuple[float, str]:
 
 
 def raw_quote_support(quote: str, raw_text: str) -> tuple[float, str]:
-    """Similarity of a (possibly ellipsis-joined) quote to the raw ASR text."""
+    """Similarity of a (possibly ellipsis-joined) quote to the raw ASR text.
+
+    A raw token such as '48-tisíc.' holds two quote words, so each part also
+    tries windows one token shorter and longer than its word count.
+    """
     parts = [p for p in _ELLIPSIS_RE.split(quote) if len(normalize(p)) >= MIN_QUOTE_LEN]
-    scored = [best_window(p, raw_text) for p in (parts or [quote])]
+    scored = []
+    for p in parts or [quote]:
+        n = len(normalize(p).split())
+        sizes = dict.fromkeys((n, max(1, n - 1), n + 1))
+        scored.append(max((best_window(p, raw_text, size=k) for k in sizes), key=lambda s: s[0]))
     return min(s for s, _ in scored), " … ".join(w for _, w in scored)
 
 
@@ -406,27 +416,48 @@ def name_words(names: set[str] | list[str]) -> set[str]:
     return {w.casefold() for name in names for w in _WORD_RE.findall(name or "")}
 
 
-def _capitalised(text: str) -> set[str]:
-    return {w for w in _WORD_RE.findall(text or "") if w[:1].isupper()}
+_UNJUDGED = (Verdict.UNVERIFIED, Verdict.CONTESTED)
 
 
-def _edit_is_risky(result: EditResult, quote_norm: str, risky_words: set[str]) -> bool:
-    """True when the accusation could stand or fall on this applied edit.
+def edit_decides_quote(result: EditResult, line: Line, risky_words: set[str]) -> bool:
+    """True when refusing this applied edit would change who said the quote or what it asserts.
 
-    A split decides who said the quote. Any other edit matters only inside the
-    quoted span, and then whenever it touches a name: the declared edit type is
-    the model's own word for it, so a 'spelling' fix of Fico to Fica is judged
-    by what it rewrites, not by its label.
+    A split decides only when it gave the words to another speaker than the raw
+    line's. A case-only change decides only when a name changes the case of its
+    first letter ('hlas' to 'Hlas'). Any other change decides only when a name
+    appears or disappears; a proper-noun edit that changes words always does.
     """
     edit = result.edit
     if edit.type == EditType.SPLIT_TURN:
-        return True
-    if normalize(edit.after) not in quote_norm:
-        return False
+        return line.raw_speaker is not None and line.speaker != line.raw_speaker
+    before, after = _WORD_RE.findall(edit.before), _WORD_RE.findall(edit.after)
+    cb = Counter(w.casefold() for w in before)
+    ca = Counter(w.casefold() for w in after)
+    if cb == ca:
+        return any(
+            b.casefold() in risky_words and b[:1].isupper() != a[:1].isupper()
+            for b, a in zip(before, after)
+        )
     if edit.type == EditType.PROPER_NOUN:
         return True
-    words = {w.casefold() for w in _WORD_RE.findall(f"{edit.before} {edit.after}")}
-    return bool(words & risky_words) or _capitalised(edit.before) != _capitalised(edit.after)
+    return bool(set((cb - ca) + (ca - cb)) & risky_words)
+
+
+def _touching_edits(
+    g: Grounding, by_no: dict[int, Line], applied: dict[int, EditResult]
+) -> list[int]:
+    """Applied edits behind the quote: the cuts at its segments' ends and edits inside its words."""
+    ids: set[int] = set()
+    for no in g.line_nos:
+        ln = by_no[no]
+        for eid in ln.edit_ids:
+            if eid not in applied:
+                continue
+            if applied[eid].edit.type == EditType.SPLIT_TURN or (
+                eid in ln.edit_spans and spans_overlap(ln.edit_spans[eid], g.spans[no])
+            ):
+                ids.add(eid)
+    return sorted(ids)
 
 
 def _downgrade(fact: VerifiedFact, why: str, notes: list[str]) -> None:
@@ -436,59 +467,64 @@ def _downgrade(fact: VerifiedFact, why: str, notes: list[str]) -> None:
     fact.rationale = f"{fact.rationale} [{why}]".strip()
 
 
-def enforce_accusation_support(
+def enforce_attribution(
     facts: list[VerifiedFact],
     corrected_lines: list[Line],
     raw_lines: list[Line],
     log: list[EditResult],
     risky_words: set[str] | None = None,
 ) -> list[str]:
-    """Annotate every fact with its raw ASR window; downgrade False/Misleading
-    verdicts whose quote is misattributed, cross-talk only, loosely quoted, or
-    dependent on a transcript correction."""
+    """Annotate every fact with its grounded lines and raw ASR window; downgrade any
+    checked verdict, True included, whose quote is too short, misattributed, made
+    only of isolated cross-talk, loosely quoted, or decided by a transcript edit."""
     notes: list[str] = []
+    risky = risky_words or set()
     applied = {r.id: r for r in log if r.applied}
+    by_no = {ln.no: ln for ln in corrected_lines}
+    floor = {no: run.clean for run in speaker_runs(corrected_lines) for no in run.line_nos}
     for fact in facts:
         # These fields are code-owned; never trust values the LLM put in its output.
         fact.quote_raw = ""
         fact.timestamp = ""
         fact.transcript_edits = []
-        accusation = fact.verdict in _ACCUSATION
+        judged = fact.verdict not in _UNJUDGED
         if len(normalize(fact.quote)) < MIN_QUOTE_LEN:
-            # Too short to attribute to a line; an accusation needs a substantive quote.
-            if accusation:
+            if judged:
                 _downgrade(fact, "citácia je príliš krátka na overenie", notes)
             continue
-        reliable = [ln for ln in corrected_lines if ln.speaker == fact.speaker and not ln.crosstalk]
-        parts = [p for p in _ELLIPSIS_RE.split(fact.quote or "") if p.strip()] or [fact.quote or ""]
-        hits = [ln for ln in reliable if any(quote_grounded(p, ln.text) for p in parts)]
-        if not hits or not quote_grounded(fact.quote or "", "\n".join(ln.text for ln in hits)):
-            if accusation:
+        within = set(fact.quote_lines) if fact.quote_lines else None
+        g = ground_quote(fact.quote, corrected_lines, fact.speaker, within=within)
+        if g is None:
+            if judged:
                 _downgrade(fact, "nepotvrdené priradenie rečníka", notes)
             continue
-        fact.timestamp = hits[0].ts
-        raw_text = "\n".join(
-            raw_lines[ln.raw_no].text
-            for ln in hits
-            if ln.raw_no is not None and ln.raw_no < len(raw_lines)
+        hit = [by_no[no] for no in g.line_nos]
+        fact.quote_lines = list(g.line_nos)
+        fact.grounding = fact.grounding or g.kind.value
+        fact.timestamp = hit[0].ts
+        raw_nos = dict.fromkeys(
+            ln.raw_no for ln in hit if ln.raw_no is not None and ln.raw_no < len(raw_lines)
         )
+        raw_text = "\n".join(strip_markers(raw_lines[i].text) for i in raw_nos)
         similarity, window = raw_quote_support(fact.quote, raw_text)
         fact.quote_raw = window
-        fact.transcript_edits = sorted({i for ln in hits for i in ln.edit_ids if i in applied})
-        if not accusation:
+        fact.transcript_edits = _touching_edits(g, by_no, applied)
+        if not judged:
             continue
-        quote_norm = normalize(fact.quote)
-        risky = [
-            applied[i]
-            for i in fact.transcript_edits
-            if _edit_is_risky(applied[i], quote_norm, risky_words or set())
-        ]
-        if similarity < RAW_MIN_SIMILARITY:
+        touched = set(fact.transcript_edits)
+        if not any(floor.get(no, True) for no in g.line_nos):
+            _downgrade(fact, "citácia len z prekrývajúcej sa reči", notes)
+        elif similarity < RAW_MIN_SIMILARITY:
             _downgrade(fact, "citácia sa nezhoduje s pôvodným prepisom", notes)
-        elif risky:
-            _downgrade(fact, "verdikt závisí od opravy prepisu", notes)
         elif not _contains_run(number_tokens(window), number_tokens(fact.quote)) or (
             negation_flip(fact.quote, window)
         ):
             _downgrade(fact, "číslo alebo zápor v citácii chýba v pôvodnom prepise", notes)
+        elif any(
+            edit_decides_quote(applied[i], ln, risky)
+            for ln in hit
+            for i in ln.edit_ids
+            if i in touched
+        ):
+            _downgrade(fact, "verdikt závisí od opravy prepisu", notes)
     return notes

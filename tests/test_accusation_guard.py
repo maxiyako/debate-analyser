@@ -1,4 +1,4 @@
-"""Offline tests: an accusation never rests on a corrected or misattributed quote."""
+"""Offline tests: no verdict rests on a corrected, cross-talk-only or misattributed quote."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from src.agents import Severity, Verdict, VerifiedFact
 from src.correction import apply_corrections
 from src.report_models import EditType, TranscriptEdit
 from src.transcript_lines import parse_lines
-from src.validation import enforce_accusation_support
+from src.validation import enforce_attribution
 
 RAW = parse_lines(
     "Moderátor [00:10]: Podporili ste to?\n"
@@ -33,7 +33,7 @@ def _fact(speaker: str, quote: str, verdict: Verdict = Verdict.FALSE) -> Verifie
 
 
 def _run(fact: VerifiedFact) -> list[str]:
-    return enforce_accusation_support([fact], CORRECTED, RAW, LOG)
+    return enforce_attribution([fact], CORRECTED, RAW, LOG)
 
 
 def test_quote_from_another_speaker_is_downgraded() -> None:
@@ -43,17 +43,20 @@ def test_quote_from_another_speaker_is_downgraded() -> None:
     assert "priradenie" in notes[0]
 
 
-def test_crosstalk_only_quote_is_downgraded() -> None:
+def test_crosstalk_line_inside_the_speakers_floor_keeps_the_verdict() -> None:
+    # Viskupič's cross-talk line at 00:20 runs straight into his clean line at
+    # 00:25: he holds the floor, so the overlap marker does not void the quote.
     fact = _fact("Marián Viskupič", "Opozícia nepodporila zvýšenie príspevku pri narodení")
-    _run(fact)
-    assert fact.verdict == Verdict.UNVERIFIED
+    assert _run(fact) == []
+    assert fact.verdict == Verdict.FALSE
 
 
-def test_quote_depending_on_proper_noun_edit_is_downgraded() -> None:
+def test_case_only_name_fix_inside_the_quote_keeps_the_verdict() -> None:
+    # HLas -> HLAS changes no word and not the first letter's case.
     fact = _fact("Erik Tomáš", "Strana HLAS presadila zvýšenie výživného")
-    notes = _run(fact)
-    assert fact.verdict == Verdict.UNVERIFIED
-    assert "opravy prepisu" in notes[0]
+    assert _run(fact) == []
+    assert fact.verdict == Verdict.FALSE
+    assert fact.transcript_edits == [0]
 
 
 def test_spelling_only_quote_keeps_verdict_and_gets_raw_window() -> None:
@@ -63,23 +66,27 @@ def test_spelling_only_quote_keeps_verdict_and_gets_raw_window() -> None:
     assert fact.verdict == Verdict.FALSE
     assert fact.quote_raw == "zo 40 na 135 eur pre ľudi."
     assert fact.timestamp == "00:12"
-    assert fact.transcript_edits == [0, 1]
+    assert fact.quote_lines == [1]
+    # The HLAS fix sits outside the quoted words, so only the ľudí fix is listed.
+    assert fact.transcript_edits == [1]
 
 
 def test_loose_quote_below_raw_similarity_is_downgraded() -> None:
     fact = _fact(
         "Marián Viskupič",
-        "Vláda zobrala každej rodine 858 eur cez konsolidáciu a ešte oveľa viac peňazí",
+        # Grounds at 0.83 (>= 0.80) but stays under the 0.85 raw-similarity bar.
+        "Vláda vzala každej rodine 858 eur pre konsolidovaním",
     )
     notes = _run(fact)
     assert fact.verdict == Verdict.UNVERIFIED
     assert "nezhoduje" in notes[0]
 
 
-def test_true_verdicts_are_annotated_not_downgraded() -> None:
+def test_true_verdict_on_another_speakers_line_is_downgraded() -> None:
     fact = _fact("Marián Viskupič", "zvýšenie výživného zo 40 na 135 eur", Verdict.TRUE)
-    assert _run(fact) == []
-    assert fact.verdict == Verdict.TRUE
+    notes = _run(fact)
+    assert fact.verdict == Verdict.UNVERIFIED
+    assert "priradenie" in notes[0]
 
 
 def test_llm_invented_code_fields_are_overwritten() -> None:
@@ -94,7 +101,7 @@ def test_llm_invented_code_fields_are_overwritten() -> None:
     _run(ok)
     assert ok.quote_raw == "zo 40 na 135 eur pre ľudi."
     assert ok.timestamp == "00:12"
-    assert ok.transcript_edits == [0, 1]
+    assert ok.transcript_edits == [1]
 
 
 # --- fix round 1 ------------------------------------------------------------
@@ -107,10 +114,11 @@ def _run_on(
     fact: VerifiedFact,
     edits: list[TranscriptEdit] | None = None,
     risky_words: set[str] | None = None,
+    allowed: set[str] | None = None,
 ) -> list[str]:
     raw = parse_lines(text)
-    corrected, log = apply_corrections(raw, edits or [], set(), SPEAKERS)
-    return enforce_accusation_support(
+    corrected, log = apply_corrections(raw, edits or [], allowed or set(), SPEAKERS)
+    return enforce_attribution(
         [fact], corrected, raw, log, risky_words=risky_words
     )
 
@@ -149,8 +157,9 @@ def test_split_turn_dependent_quote_is_downgraded() -> None:
     assert "opravy prepisu" in notes[0]
 
 
-def test_quote_from_the_first_half_of_a_split_line_is_downgraded() -> None:
-    # The cut decides who said the first half just as much as the second.
+def test_quote_from_the_first_half_of_a_split_line_keeps_the_verdict() -> None:
+    # Refusing the split would leave these words with Erik Tomáš, the raw
+    # line's speaker, so the split does not decide who said them.
     text = (
         "Erik Tomáš [00:10]: Vláda zobrala každej rodine 858 eur cez konsolidáciu. "
         "Ja s tým zásadne nesúhlasím a budem hlasovať proti.\n"
@@ -166,8 +175,8 @@ def test_quote_from_the_first_half_of_a_split_line_is_downgraded() -> None:
     fact = _fact("Erik Tomáš", "Vláda zobrala každej rodine 858 eur cez konsolidáciu")
     notes = _run_on(text, fact, edits)
     assert fact.transcript_edits == [0]
-    assert fact.verdict == Verdict.UNVERIFIED
-    assert "opravy prepisu" in notes[0]
+    assert notes == []
+    assert fact.verdict == Verdict.FALSE
 
 
 def test_number_mismatch_with_raw_window_is_downgraded() -> None:
@@ -193,8 +202,8 @@ def test_short_quote_is_not_annotated_from_arbitrary_lines() -> None:
     assert accusation.verdict == Verdict.UNVERIFIED
     assert (accusation.quote_raw, accusation.timestamp, accusation.transcript_edits) == ("", "", [])
     true_fact = _fact("Erik Tomáš", "eur", Verdict.TRUE)
-    assert _run(true_fact) == []
-    assert true_fact.verdict == Verdict.TRUE
+    notes = _run(true_fact)
+    assert true_fact.verdict == Verdict.UNVERIFIED and "krátka" in notes[0]
     assert (true_fact.quote_raw, true_fact.timestamp, true_fact.transcript_edits) == ("", "", [])
 
 
@@ -313,7 +322,8 @@ def test_spelling_edit_changing_a_capitalised_word_is_risky() -> None:
     text = "Erik Tomáš [00:12]: Premiér Fico to povedal pred kamerami celému národu.\n"
     edits = [TranscriptEdit(line_no=0, type=EditType.SPELLING, before="Fico", after="Fica")]
     fact = _fact("Erik Tomáš", "Premiér Fica to povedal pred kamerami celému národu")
-    notes = _run_on(text, fact, edits)
+    # In a real run name_words() supplies "fico" from the roster and briefing.
+    notes = _run_on(text, fact, edits, risky_words={"fico"})
     assert fact.verdict == Verdict.UNVERIFIED
     assert "opravy prepisu" in notes[0]
 
@@ -324,3 +334,120 @@ def test_ordinary_spelling_edit_in_the_quote_keeps_the_verdict() -> None:
     fact = _fact("Erik Tomáš", "Zvýšili sme výživné pre ľudí v celej krajine")
     assert _run_on(text, fact, edits, risky_words={"hlas", "fico"}) == []
     assert fact.verdict == Verdict.FALSE
+
+
+# --- attribution guard (findings 3 and 9) -------------------------------------
+
+# d9OlQlzRbf4 01:00:53-01:01:11, copied from the corrected transcript.
+POSTAL = (
+    "Michal Šimečka [01:00:53]: (cez seba) voľný vzor do zahraničia\n"
+    "Juraj Blanár [01:00:55]: Čo to kritizujete? 73 000 požiadalo, viete, koľko odovzdalo? 53 000.\n"
+    "Juraj Blanár [01:01:00]: (cez seba) 48-tisíc. No tak a čo teraz mi vysvetlíte? Počkajte, počkajte.\n"
+    "Michal Šimečka [01:01:00]: (cez seba) A tých ste nevážili? To vám je jedno, tých si nevážite? Vy\n"
+    "Juraj Blanár [01:01:03]: Vydržte, veď vydržte. 12 000 voličov zo zahraničia sa kdesi stratilo. Viete, koľko prišlo ešte po voľbách, musím potom\n"
+    "Juraj Blanár [01:01:11]: (cez seba) Počkajte, vydržte, viete, koľko\n"
+)
+
+
+def test_postal_vote_quote_over_in_run_crosstalk_keeps_misleading() -> None:
+    fact = _fact(
+        "Juraj Blanár",
+        "73 000 požiadalo, viete, koľko odovzdalo? 53 000. ... 48-tisíc.",
+        Verdict.MISLEADING,
+    )
+    assert _run_on(POSTAL, fact) == []
+    assert fact.verdict == Verdict.MISLEADING
+    assert fact.quote_lines == [1, 2] and fact.timestamp == "01:00:55"
+
+
+def test_raw_support_accepts_a_hyphenated_raw_token_as_two_words() -> None:
+    from src.validation import raw_quote_support
+
+    raw = "Čo to kritizujete? 73 000 požiadalo, viete, koľko odovzdalo? 53 000.\n48-tisíc. No tak a čo teraz."
+    similarity, window = raw_quote_support("73 000 požiadalo, viete, koľko odovzdalo? 53 000. ... 48-tisíc.", raw)
+    assert similarity == 1.0
+    assert window == "73 000 požiadalo, viete, koľko odovzdalo? 53 000. … 48-tisíc."
+
+
+def test_quote_only_on_an_isolated_interjection_is_downgraded_for_false_and_true() -> None:
+    quote = "A tých ste nevážili? To vám je jedno, tých si nevážite?"
+    for verdict in (Verdict.FALSE, Verdict.TRUE):
+        fact = _fact("Michal Šimečka", quote, verdict)
+        notes = _run_on(POSTAL, fact)
+        assert fact.verdict == Verdict.UNVERIFIED, verdict
+        assert "prekrývajúcej" in notes[0]
+
+
+def test_split_and_spelling_edits_outside_the_quote_keep_the_verdict() -> None:
+    # 617000 at 01:02:42: the moderator's "O koľko?" was split out of the
+    # minister's line and spelling fixes landed later in it; the quote is untouched.
+    raw = parse_lines(
+        "Matúš Šutaj Eštok [01:02:42]: Zvýšenie platov pre policajtov máme v programovom "
+        "vyhlásení vlády. O koľko? Ja som tu 3 roky akceptoval všetko. Vítam, že chce "
+        "zvýsť platy vyšetrívateľom. Budeme trva na tom, keby tá výsadba sa začala.\n"
+    )
+    edits = [
+        TranscriptEdit(line_no=0, type=EditType.SPLIT_TURN, before="O koľko?", new_speaker="Marek Gudiak"),
+        TranscriptEdit(
+            line_no=0,
+            type=EditType.SPELLING,
+            before="zvýsť platy vyšetrívateľom",
+            after="zvýšiť platy vyšetrovateľom",
+        ),
+        TranscriptEdit(line_no=0, type=EditType.SPELLING, before="trva", after="trvať"),
+        TranscriptEdit(line_no=0, type=EditType.SPELLING, before="výsadba", after="výstavba"),
+    ]
+    corrected, log = apply_corrections(raw, edits, set(), {"Matúš Šutaj Eštok", "Marek Gudiak"})
+    assert all(r.applied for r in log)
+    fact = _fact(
+        "Matúš Šutaj Eštok",
+        "Zvýšenie platov pre policajtov máme v programovom vyhlásení vlády.",
+        Verdict.MISLEADING,
+    )
+    assert enforce_attribution([fact], corrected, raw, log) == []
+    assert fact.verdict == Verdict.MISLEADING
+    assert fact.transcript_edits == [0]
+
+
+def test_case_only_edits_keep_unless_a_name_changes_its_first_letter() -> None:
+    kdh = "Erik Tomáš [00:12]: Za tento zákon hlasovalo aj KDh a celá opozícia v parlamente.\n"
+    fact = _fact("Erik Tomáš", "Za tento zákon hlasovalo aj KDH a celá opozícia v parlamente")
+    edits = [TranscriptEdit(line_no=0, type=EditType.PROPER_NOUN, before="KDh", after="KDH")]
+    assert _run_on(kdh, fact, edits, risky_words={"kdh"}, allowed={"KDH"}) == []
+    assert fact.verdict == Verdict.FALSE
+
+    ft = "Erik Tomáš [00:12]: Podľa financial times chce Nemecko zrušiť právo veta v Únii.\n"
+    fact = _fact("Erik Tomáš", "Podľa Financial Times chce Nemecko zrušiť právo veta v Únii")
+    edits = [TranscriptEdit(line_no=0, type=EditType.SPELLING, before="financial times", after="Financial Times")]
+    assert _run_on(ft, fact, edits, risky_words={"fico"}) == []
+    assert fact.verdict == Verdict.FALSE
+
+    hlas = "Erik Tomáš [00:12]: Tento hlas rozhodol o zvýšení daní pre všetkých ľudí.\n"
+    fact = _fact("Erik Tomáš", "Tento Hlas rozhodol o zvýšení daní pre všetkých ľudí")
+    edits = [TranscriptEdit(line_no=0, type=EditType.SPELLING, before="hlas", after="Hlas")]
+    notes = _run_on(hlas, fact, edits, risky_words={"hlas"})
+    assert fact.verdict == Verdict.UNVERIFIED and "opravy prepisu" in notes[0]
+
+
+def test_proper_noun_edit_that_changes_the_name_is_downgraded() -> None:
+    text = "Erik Tomáš [00:12]: Premiér Fiko to povedal pred kamerami celému národu.\n"
+    edits = [TranscriptEdit(line_no=0, type=EditType.PROPER_NOUN, before="Fiko", after="Fico")]
+    fact = _fact("Erik Tomáš", "Premiér Fico to povedal pred kamerami celému národu")
+    notes = _run_on(text, fact, edits, allowed={"Fico"})
+    assert fact.verdict == Verdict.UNVERIFIED and "opravy prepisu" in notes[0]
+
+
+def test_risky_edit_outside_the_quoted_words_is_ignored() -> None:
+    text = "Erik Tomáš [00:12]: Premiér Fico to povedal. Zvýšili sme výživné pre ľudí v celej krajine.\n"
+    edits = [TranscriptEdit(line_no=0, type=EditType.SPELLING, before="Fico", after="Fica")]
+    fact = _fact("Erik Tomáš", "Zvýšili sme výživné pre ľudí v celej krajine")
+    assert _run_on(text, fact, edits, risky_words={"fico"}) == []
+    assert fact.verdict == Verdict.FALSE and fact.transcript_edits == []
+
+
+def test_unverified_and_contested_are_annotated_but_never_downgraded() -> None:
+    unverified = _fact("Marián Viskupič", "zvýšenie výživného zo 40 na 135 eur", Verdict.UNVERIFIED)
+    contested = _fact("Erik Tomáš", "zo 40 na 135 eur pre ľudí", Verdict.CONTESTED)
+    assert enforce_attribution([unverified, contested], CORRECTED, RAW, LOG) == []
+    assert unverified.verdict == Verdict.UNVERIFIED and unverified.timestamp == ""
+    assert contested.verdict == Verdict.CONTESTED and contested.timestamp == "00:12"
