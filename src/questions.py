@@ -13,13 +13,14 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import dataclass, field
 from typing import Callable
 
 from pydantic import BaseModel, Field
 
-from src.grounding import MIN_QUOTE_LEN
+from src.grounding import MIN_QUOTE_LEN, ground_quote
 from src.report_models import QuestionItem, QuestionKind, QuestionOutcome, SpeakerMap
-from src.transcript_lines import Line, strip_markers, ts_seconds
+from src.transcript_lines import Line, speaker_runs, strip_markers, ts_seconds
 
 logger = logging.getLogger(__name__)
 
@@ -146,6 +147,289 @@ def extract_question_candidates(
             )
         )
     return items
+
+
+@dataclass
+class Turn:
+    id: int
+    line_nos: list[int]  # moderator lines, in order
+    ts: str  # first moderator line
+    text: str  # moderator text, markers stripped
+
+
+def moderator_turns(lines: list[Line], moderator: str) -> list[Turn]:
+    """The moderator's floor runs: other speakers' cross-talk does not split a
+    turn, their clean line ends it."""
+    by_no = {ln.no: ln for ln in lines}
+    runs = [r for r in speaker_runs(lines) if r.speaker == moderator]
+    return [
+        Turn(
+            id=k,
+            line_nos=list(r.line_nos),
+            ts=by_no[r.line_nos[0]].ts,
+            text=" ".join(t for no in r.line_nos if (t := strip_markers(by_no[no].text))),
+        )
+        for k, r in enumerate(runs, 1)
+    ]
+
+
+_EXTRACT_PROMPT = (
+    "Below are moderator TURNs from a Slovak TV debate. List every distinct demand "
+    "the moderator puts to a guest: questions, and also requests with no question "
+    "mark ('povedzte dôvody', 'legitímne sa vás pýtam ...').\n"
+    "For each ask give:\n"
+    "- turn_id: the TURN number.\n"
+    "- span: the moderator's words copied exactly from MODERATOR, without "
+    "timestamps; join fragments with ' … '.\n"
+    "- addressee: one name from GUESTS, 'all' when the ask goes to every guest, "
+    "or 'none'.\n"
+    "- kind: challenging (a direct question on substance that requires a "
+    "concrete answer: a position (yes/no), a number, responsibility, a deadline, "
+    "or a confrontation with a contradiction or a fact), open (a soft open "
+    "invitation, 'Ako to vidíte?'), procedural (running the debate: "
+    "'Dokončíte?', 'Môžeme ísť ďalej?'), or rhetorical (no answer expected).\n"
+    "- demand: one Slovak sentence saying what answer is demanded.\n"
+    "- repeat_of: the key of an earlier ask with the same demand to the same "
+    "guest, else null. An ask's key is TURN.N, where N is its position (1, 2, ...) "
+    "among the asks you list for that turn. EARLIER ASKS lists keys from before "
+    "these turns.\n"
+    "Rules:\n"
+    "- Several questions in one turn about one demand ('Stihne sa to? Bude sa to "
+    "dať? Ako to máte premyslené?') are one ask whose span covers all of them.\n"
+    "- A question the moderator answers himself in the same turn, or a setup "
+    "line followed by his own statement, is rhetorical.\n"
+    "- Opening and closing words to the audience are not asks.\n"
+    "- Judge kind by what the ask demands. The context after shows who speaks "
+    "next; do not use it to judge the answer.\n"
+)
+
+
+class ExtractedAsk(BaseModel):
+    """Plain strings, so one invented value drops one ask, not the batch."""
+
+    turn_id: int
+    span: str
+    addressee: str = "none"
+    kind: str = ""
+    demand: str = ""
+    repeat_of: str | None = None
+
+
+class AskBatch(BaseModel):
+    asks: list[ExtractedAsk] = Field(default_factory=list)
+
+
+def build_extract_prompt(
+    turns: list[Turn], lines: list[Line], guests: list[str], earlier: list[tuple[str, str, str]]
+) -> str:
+    pos = _positions(lines)
+    by_no = {ln.no: ln for ln in lines}
+
+    def context(seg: list[Line]) -> str:
+        return "\n".join(f"    {ln.speaker} [{ln.ts}]: {ln.text}" for ln in seg) or "    (none)"
+
+    blocks = []
+    for t in turns:
+        first, last = pos[t.line_nos[0]], pos[t.line_nos[-1]]
+        said = " ".join(
+            f"[{by_no[no].ts}] {txt}" for no in t.line_nos if (txt := strip_markers(by_no[no].text))
+        )
+        blocks.append(
+            f"TURN {t.id} [{t.ts}]\n"
+            f"  context before:\n{context(lines[max(0, first - CONTEXT_LINES) : first])}\n"
+            f"  MODERATOR: {said}\n"
+            f"  context after:\n{context(lines[last + 1 : last + 1 + CONTEXT_LINES])}"
+        )
+    head = f"GUESTS: {'; '.join(guests)}\n"
+    if earlier:
+        head += "EARLIER ASKS:\n" + "\n".join(f"  {k} to {a}: {d}" for k, a, d in earlier) + "\n"
+    return _EXTRACT_PROMPT + "\n" + head + "\n" + "\n\n".join(blocks)
+
+
+@dataclass
+class _Ask:
+    key: str
+    turn: int  # index into the turn list
+    kind: QuestionKind
+    span: str  # grounded transcript text
+    ts: str  # first grounded line
+    addressee: str | None
+    demand: str
+    repeat_of: str | None
+    repeats: list[_Ask] = field(default_factory=list)
+
+
+def extract_asks(
+    turns: list[Turn],
+    lines: list[Line],
+    moderator: str,
+    guests: list[str],
+    *,
+    llm: Callable[[str], AskBatch],
+    batch: int,
+) -> tuple[list[_Ask], list[list[Turn]], list[str]]:
+    """Asks that ground in their turn and come after the first guest line; the
+    batches whose call failed; notes."""
+    index = {t.id: k for k, t in enumerate(turns)}
+    by_no = {ln.no: ln for ln in lines}
+    pos = _positions(lines)
+    first_guest = next((k for k, ln in enumerate(lines) if ln.speaker in guests), len(lines))
+    asks: list[_Ask] = []
+    failed: list[list[Turn]] = []
+    notes: list[str] = []
+    for b in range(0, len(turns), batch):
+        chunk = turns[b : b + batch]
+        ids = {t.id for t in chunk}
+        earlier = [(a.key, a.addressee or "none", a.demand) for a in asks[-EARLIER_ASKS:]]
+        try:
+            out = llm(build_extract_prompt(chunk, lines, guests, earlier))
+        except Exception as exc:  # noqa: BLE001 - this batch falls back to the `?` detector
+            failed.append(chunk)
+            notes.append(
+                (
+                    f"Question extraction: turns {chunk[0].id}-{chunk[-1].id} failed ({exc}); "
+                    "`?` detector used"
+                )[:300]
+            )
+            continue
+        n_in_turn: dict[int, int] = {}
+        for a in out.asks:
+            if a.turn_id not in ids:
+                notes.append(f"Question extraction: ask for unknown turn {a.turn_id} ignored")
+                continue
+            n_in_turn[a.turn_id] = n = n_in_turn.get(a.turn_id, 0) + 1
+            key = f"{a.turn_id}.{n}"
+            turn = turns[index[a.turn_id]]
+            kind = _as_enum(QuestionKind, a.kind)
+            if kind is None:
+                notes.append(f"Question extraction: ask {key} [{turn.ts}] has invalid kind {a.kind!r}; dropped")
+                continue
+            g = ground_quote(_TS_ANY.sub(" ", a.span), lines, moderator, within=set(turn.line_nos))
+            if g is None:
+                notes.append(
+                    f'Question extraction: ask {key} [{turn.ts}] span not found in the turn; '
+                    f'dropped: "{a.span[:120]}"'
+                )
+                continue
+            if pos[g.line_nos[0]] < first_guest:
+                notes.append(f"Question extraction: ask {key} [{turn.ts}] before any guest spoke; dropped")
+                continue
+            addressee = a.addressee if a.addressee in guests else _addressee(turn.text, guests)
+            asks.append(
+                _Ask(
+                    key=key,
+                    turn=index[a.turn_id],
+                    kind=kind,
+                    span=g.text,
+                    ts=by_no[g.line_nos[0]].ts,
+                    addressee=addressee,
+                    demand=a.demand.strip(),
+                    repeat_of=(a.repeat_of or "").strip() or None,
+                )
+            )
+    return asks, failed, notes
+
+
+def build_items(
+    asks: list[_Ask], turns: list[Turn], lines: list[Line], guests: list[str]
+) -> tuple[list[QuestionItem], list[str]]:
+    """Resolve addressees, merge repeats and cut the answer windows."""
+    pos = _positions(lines)
+    marked = any(ln.crosstalk for ln in lines)
+    notes: list[str] = []
+
+    def first(t: int) -> int:
+        return pos[turns[t].line_nos[0]]
+
+    def last(t: int) -> int:
+        return pos[turns[t].line_nos[-1]]
+
+    def stop_after(t: int, holders: set[int]) -> int:
+        nxt = min((h for h in holders if h > t), default=None)
+        return first(nxt) if nxt is not None else len(lines)
+
+    ask_turns = {a.turn for a in asks if a.kind != QuestionKind.PROCEDURAL}
+    kept: list[_Ask] = []
+    for a in asks:
+        if a.addressee is None:
+            a.addressee = next(
+                (
+                    ln.speaker
+                    for ln in lines[last(a.turn) + 1 : stop_after(a.turn, ask_turns)]
+                    if ln.speaker in guests and not ln.crosstalk
+                ),
+                None,
+            )
+        if a.addressee is None:
+            notes.append(f"Question extraction: ask {a.key} [{a.ts}] has no addressee; dropped")
+            continue
+        kept.append(a)
+
+    roots: dict[str, _Ask] = {}
+    counted: list[_Ask] = []
+    for a in kept:
+        target = roots.get(a.repeat_of) if a.repeat_of else None
+        if target is not None and target.addressee == a.addressee:
+            target.repeats.append(a)
+            roots[a.key] = target
+            continue
+        if a.repeat_of:
+            notes.append(
+                f"Question extraction: ask {a.key} [{a.ts}] repeat_of {a.repeat_of} rejected; counted as new"
+            )
+        roots[a.key] = a
+        counted.append(a)
+
+    bounds = {a.turn for a in counted if a.kind != QuestionKind.PROCEDURAL}
+    items: list[QuestionItem] = []
+    for a in counted:
+        stop = stop_after(max([a.turn, *(r.turn for r in a.repeats)]), bounds)
+        inside = {p for r in a.repeats for p in range(first(r.turn), last(r.turn) + 1)}
+        answer = [
+            lines[p]
+            for p in range(last(a.turn) + 1, stop)
+            if p not in inside and lines[p].speaker == a.addressee
+        ]
+        text = " ".join(t for ln in answer if (t := strip_markers(ln.text)))
+        items.append(
+            QuestionItem(
+                id=len(items) + 1,
+                timestamp=a.ts,
+                addressee=a.addressee,
+                question=a.span[:600],
+                answer_words=len(text.split()),
+                answer_text=text,
+                kind=a.kind,
+                demand=a.demand,
+                repeats=[f"[{r.ts}] {r.span[:300]}" for r in a.repeats],
+                cut_evidence=_cut_evidence(answer, lines, pos, marked),
+                source="extract",
+                ended_by=_line_label(lines, stop),
+            )
+        )
+    return items, notes
+
+
+def extract_items(
+    lines: list[Line],
+    moderator: str,
+    guests: list[str],
+    *,
+    llm: Callable[[str], AskBatch],
+    batch: int,
+) -> tuple[list[QuestionItem], set[int], list[str]]:
+    """Counted asks as items; the line numbers of failed batches (for the
+    `?` detector); notes."""
+    turns = moderator_turns(lines, moderator)
+    asks, failed, notes = extract_asks(turns, lines, moderator, guests, llm=llm, batch=batch)
+    items, more = build_items(asks, turns, lines, guests)
+    pos = _positions(lines)
+    fallback = {
+        lines[p].no
+        for chunk in failed
+        for p in range(pos[chunk[0].line_nos[0]], pos[chunk[-1].line_nos[-1]] + 1)
+    }
+    return items, fallback, notes + more
 
 
 _MIN_EVIDENCE_CHARS = 15

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Callable
+
 from src.questions import extract_question_candidates
-from src.transcript_lines import parse_lines
+from src.transcript_lines import parse_lines, ts_seconds
 
 GUESTS = ["Erik Tomáš", "Marián Viskupič"]
 LINES = parse_lines(
@@ -303,3 +305,234 @@ def test_legacy_prompt_keeps_kind_and_gains_short_answer_rule() -> None:
     prompt = build_question_prompt(extract_question_candidates(LINES, "Moderátor", GUESTS))
     assert "- challenging:" in prompt
     assert "Length is not evidence of evasion" in prompt
+
+
+# --- Question audit: extraction (findings 1 and 8) ---------------------------
+
+from src.questions import (  # noqa: E402
+    AskBatch,
+    ExtractedAsk,
+    Turn,
+    extract_items,
+    moderator_turns,
+)
+
+KRAL, SIM, BLA = "Braňo Král", "Michal Šimečka", "Juraj Blanár"
+D9_GUESTS = [SIM, BLA]
+PARTIAL = QuestionOutcome.PARTIAL
+
+
+def _asks(*asks: ExtractedAsk):
+    return lambda prompt: AskBatch(asks=list(asks))
+
+
+# d9OlQlzRbf4 27:30-27:42: Blanár's cross-talk sits inside Král's question.
+CROSSTALK = parse_lines(
+    "Juraj Blanár [27:30]: Slovensko je krajina, ktorá podpisuje všetky dohody.\n"
+    "Juraj Blanár [27:35]: (cez seba) krajina, ktorá podpisuje a mohla povedať\n"
+    "Braňo Král [27:35]: (cez seba) Pán Blanár, prečo sme potom iba na\n"
+    "Braňo Král [27:37]: oni napríklad pozorovatelia\n"
+    "Braňo Král [27:39]: (cez seba) Pri koalícii ochotných, kde je takmer 40\n"
+    "Juraj Blanár [27:39]: (cez seba) No na to mám veľmi jednoduchú odpoveď.\n"
+    "Braňo Král [27:41]: áno\n"
+    "Braňo Král [27:42]: (cez seba) krajín\n"
+    "Juraj Blanár [27:42]: (cez seba) Na to mám veľmi\n"
+    "Juraj Blanár [27:42]: jednoducho od začiatku, pán redaktor, táto koalícia ochotných nič nedosiahla.\n"
+)
+
+
+def test_guest_crosstalk_does_not_split_a_turn() -> None:
+    assert moderator_turns(CROSSTALK, KRAL) == [
+        Turn(
+            id=1,
+            line_nos=[2, 3, 4, 6, 7],
+            ts="27:35",
+            text="Pán Blanár, prečo sme potom iba na oni napríklad pozorovatelia "
+            "Pri koalícii ochotných, kde je takmer 40 áno krajín",
+        )
+    ]
+
+
+def test_guest_clean_line_ends_a_turn() -> None:
+    lines = parse_lines(
+        "Braňo Král [10:00]: Pán Blanár, prečo?\n"
+        "Juraj Blanár [10:02]: Lebo tak.\n"
+        "Braňo Král [10:05]: A kedy?\n"
+    )
+    assert [t.line_nos for t in moderator_turns(lines, KRAL)] == [[0], [2]]
+
+
+def test_crosstalk_question_is_one_item_with_the_answer_after_the_turn() -> None:
+    llm = _asks(ExtractedAsk(
+        turn_id=1, span="Pán Blanár, prečo sme potom iba na oni napríklad pozorovatelia "
+        "… Pri koalícii ochotných, kde je takmer 40",
+        addressee=BLA, kind="challenging", demand="Prečo je Slovensko len pozorovateľom?",
+    ))
+    items, fallback, notes = extract_items(CROSSTALK, KRAL, D9_GUESTS, llm=llm, batch=25)
+    assert fallback == set() and notes == []
+    [it] = items
+    assert (it.timestamp, it.addressee, it.kind, it.source) == ("27:35", BLA, CH, "extract")
+    assert it.question.startswith("Pán Blanár, prečo sme potom iba na")
+    # Blanár's cross-talk inside the turn is not answer; the lines after it are.
+    assert it.answer_text == (
+        "Na to mám veľmi jednoducho od začiatku, pán redaktor, "
+        "táto koalícia ochotných nič nedosiahla."
+    )
+
+
+# d9OlQlzRbf4 00:07-04:57: the cold open, the live start, and the opener with no `?`.
+OPENER = parse_lines(
+    "Braňo Král [00:07]: Dobrý deň, v Číne sa stretli mocní muži dnešného sveta. "
+    "prešlo už pár dní. kto z nich už dozrel? vitajte v politike!\n"
+    "Braňo Král [03:10]: Dobrý deň, je nedeľa, 11 hodín a vítam mojich dnešných hostí, "
+    "minister zahraničných vecí Juraj Blanár a Michal Šimečka, predseda Progresívneho Slovenska.\n"
+    "Michal Šimečka [03:24]: Dobrý deň, tiež ďakujem za pozvanie.\n"
+    "Braňo Král [03:25]: ja som takisto rád, že ste pozvanie prijali. pán Šimečka, začnem dnes "
+    "netradične u vás, opozícia dala návrh na odvolanie Juraja Blanára. nech sa páči, povedzte dôvody.\n"
+    "Michal Šimečka [03:41]: Ďakujem pekne. 64 poslancov Národnej rady podáva návrh na odvolanie "
+    "pána ministra zahraničia. Pán minister sa spreneveril svojej funkcii.\n"
+    "Juraj Blanár [04:57]: Viete, ja sa musím usmievať nad tým, pán Šimečka, lebo ste nervózny.\n"
+)
+OPENER_ASKS = _asks(
+    ExtractedAsk(turn_id=1, span="kto z nich už dozrel?", addressee="all", kind="challenging",
+                 demand="Kto dozrel?"),
+    ExtractedAsk(turn_id=2, span="pán Šimečka, začnem dnes netradične u vás … nech sa páči, povedzte dôvody",
+                 addressee=SIM, kind="challenging", demand="Prečo opozícia navrhuje odvolať ministra?"),
+)
+
+
+def test_ask_before_any_guest_is_dropped_and_opener_without_question_mark_counts() -> None:
+    items, _, notes = extract_items(OPENER, KRAL, D9_GUESTS, llm=OPENER_ASKS, batch=25)
+    assert [(i.timestamp, i.addressee) for i in items] == [("03:25", SIM)]
+    assert items[0].answer_text.startswith("Ďakujem pekne. 64 poslancov")
+    assert items[0].answer_words == 19
+    assert notes == ["Question extraction: ask 1.1 [00:07] before any guest spoke; dropped"]
+
+
+def test_legacy_detector_takes_the_cold_open_question() -> None:
+    # The bug the extraction fixes: the monologue question gets Šimečka's reply.
+    [it] = extract_question_candidates(OPENER, KRAL, D9_GUESTS, ts_seconds("00:07"))
+    assert (it.timestamp, it.addressee, it.source) == ("00:07", SIM, "legacy")
+
+
+def test_span_that_does_not_ground_is_dropped_with_a_note() -> None:
+    llm = _asks(ExtractedAsk(turn_id=2, span="Toto moderátor v tejto relácii nikdy nepovedal",
+                             addressee=SIM, kind="challenging"))
+    items, _, notes = extract_items(OPENER, KRAL, D9_GUESTS, llm=llm, batch=25)
+    assert items == []
+    assert notes[0].startswith("Question extraction: ask 2.1 [03:25] span not found in the turn")
+
+
+def test_addressee_falls_back_to_vocative_then_next_guest() -> None:
+    llm = _asks(ExtractedAsk(turn_id=2, span="nech sa páči, povedzte dôvody", addressee="all",
+                             kind="challenging"))
+    [it] = extract_items(OPENER, KRAL, D9_GUESTS, llm=llm, batch=25)[0]
+    assert it.addressee == SIM  # "pán Šimečka" in the turn
+    lines = parse_lines(
+        "Juraj Blanár [10:00]: Dobrý deň.\n"
+        "Braňo Král [10:05]: Koľko to bude stáť a kto to zaplatí?\n"
+        "Michal Šimečka [10:08]: (cez seba) No\n"
+        "Juraj Blanár [10:09]: Zaplatí to štát.\n"
+    )
+    llm = _asks(ExtractedAsk(turn_id=1, span="Koľko to bude stáť a kto to zaplatí?",
+                             addressee="none", kind="challenging"))
+    [it] = extract_items(lines, KRAL, D9_GUESTS, llm=llm, batch=25)[0]
+    assert it.addressee == BLA  # the next guest with a clean line
+
+
+# d9OlQlzRbf4 01:07:07-01:07:21: the moderator presses the same demand twice.
+PRESS = parse_lines(
+    "Michal Šimečka [01:07:07]: budeme spoločne prispievať na našu predvolebnú kampaň. "
+    "Aj tam je to rozdelenie férové.\n"
+    "Michal Šimečka [01:07:14]: (cez seba) rovnako ako\n"
+    "Braňo Král [01:07:14]: (cez seba) Majú peniaze na to?\n"
+    "Michal Šimečka [01:07:15]: áno\n"
+    "Braňo Král [01:07:15]: majú.\n"
+    "Braňo Král [01:07:16]: (cez seba) Aj ste sa pýtali, že z akých zdrojov?\n"
+    "Michal Šimečka [01:07:16]: (cez seba) alebo si požičajú, alebo\n"
+    "Michal Šimečka [01:07:17]: Áno, alebo si požičajú.\n"
+    "Braňo Král [01:07:19]: Že či im niekto, ak majú na\n"
+    "Braňo Král [01:07:20]: (cez seba) týka takéto\n"
+    "Michal Šimečka [01:07:20]: (cez seba) to je, to je\n"
+    "Braňo Král [01:07:21]: Môžte povedať ešte nejaké výsledky?\n"
+    "Michal Šimečka [01:07:21]: to je ich vec. My máme peniaze od štátu za mandáty, "
+    "alebo si tiež budeme musieť požičať.\n"
+)
+
+
+def _press_asks(repeat_to: str) -> Callable:
+    return _asks(
+        ExtractedAsk(turn_id=1, span="Majú peniaze na to?", addressee=SIM, kind="challenging",
+                     demand="Majú Demokrati peniaze na kampaň?"),
+        ExtractedAsk(turn_id=2, span="Aj ste sa pýtali, že z akých zdrojov?", addressee=repeat_to,
+                     kind="challenging", demand="Z akých zdrojov?", repeat_of="1.1"),
+        ExtractedAsk(turn_id=3, span="Môžte povedať ešte nejaké výsledky?", addressee=SIM, kind="open"),
+    )
+
+
+def test_repeat_merges_and_extends_the_answer_window() -> None:
+    items, _, notes = extract_items(PRESS, KRAL, D9_GUESTS, llm=_press_asks(SIM), batch=25)
+    assert notes == []
+    assert [(i.timestamp, i.kind) for i in items] == [("01:07:14", CH), ("01:07:21", OPEN)]
+    first = items[0]
+    assert first.repeats == ["[01:07:16] Aj ste sa pýtali, že z akých zdrojov"]
+    assert first.answer_text == "áno alebo si požičajú, alebo Áno, alebo si požičajú."
+    assert first.cut_evidence is False
+    assert first.ended_by == "Braňo Král [01:07:19]: Že či im niekto, ak majú na"
+    # Šimečka's cross-talk inside the 01:07:19 turn is not part of the next answer.
+    assert items[1].answer_text.startswith("to je ich vec.")
+
+
+def test_repeat_to_another_guest_is_a_new_item() -> None:
+    items, _, notes = extract_items(PRESS, KRAL, D9_GUESTS, llm=_press_asks(BLA), batch=25)
+    assert [(i.timestamp, i.addressee) for i in items] == [
+        ("01:07:14", SIM), ("01:07:16", BLA), ("01:07:21", SIM),
+    ]
+    assert items[0].answer_text == "áno"  # the new ask at 01:07:15 ends the window
+    assert items[1].answer_words == 0
+    assert notes == ["Question extraction: ask 2.1 [01:07:16] repeat_of 1.1 rejected; counted as new"]
+
+
+def test_cut_evidence_from_crosstalk_after_the_last_answer_line() -> None:
+    lines = parse_lines(
+        "Juraj Blanár [20:00]: Dobrý deň.\n"
+        "Braňo Král [20:01]: Pán Blanár, podpíšete to, áno alebo nie?\n"
+        "Juraj Blanár [20:04]: Ja vám poviem, že tá zmluva je\n"
+        "Michal Šimečka [20:06]: (cez seba) To je klamstvo!\n"
+        "Michal Šimečka [20:07]: Celé je to klamstvo od začiatku do konca.\n"
+    )
+    llm = _asks(ExtractedAsk(turn_id=1, span="Pán Blanár, podpíšete to, áno alebo nie?",
+                             addressee=BLA, kind="challenging"))
+    [it] = extract_items(lines, KRAL, D9_GUESTS, llm=llm, batch=25)[0]
+    assert it.cut_evidence is True
+
+
+def test_cut_evidence_without_markers_reads_terminal_punctuation() -> None:
+    lines = parse_lines(
+        "Juraj Blanár [20:00]: Dobrý deň.\n"
+        "Braňo Král [20:01]: Pán Blanár, podpíšete to, áno alebo nie?\n"
+        "Juraj Blanár [20:04]: Ja vám poviem, že tá zmluva je\n"
+        "Michal Šimečka [20:07]: Celé je to klamstvo od začiatku do konca.\n"
+    )
+    llm = _asks(ExtractedAsk(turn_id=1, span="Pán Blanár, podpíšete to, áno alebo nie?",
+                             addressee=BLA, kind="challenging"))
+    [it] = extract_items(lines, KRAL, D9_GUESTS, llm=llm, batch=25)[0]
+    assert it.cut_evidence is True
+    lines[2].text += "."
+    [it] = extract_items(lines, KRAL, D9_GUESTS, llm=llm, batch=25)[0]
+    assert it.cut_evidence is False
+
+
+def test_earlier_asks_reach_the_next_batch() -> None:
+    prompts: list[str] = []
+
+    def llm(prompt: str) -> AskBatch:
+        prompts.append(prompt)
+        if "TURN 1 " in prompt:
+            return AskBatch(asks=[ExtractedAsk(turn_id=1, span="Majú peniaze na to?", addressee=SIM,
+                                               kind="challenging", demand="Majú peniaze?")])
+        return AskBatch()
+
+    extract_items(PRESS, KRAL, D9_GUESTS, llm=llm, batch=1)
+    assert "EARLIER ASKS:\n" not in prompts[0]
+    assert f"  1.1 to {SIM}: Majú peniaze?" in prompts[1]
