@@ -15,6 +15,7 @@ Design goals:
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -24,7 +25,7 @@ from src.questions import question_counts, render_dodges
 from src.report_models import QuestionItem, SpeakerMap, SpeakerRole
 from src.selection import refresh_funnel_verdicts
 from src.speakers import canonical_speaker
-from src.transcript_lines import parse_lines, strip_markers, ts_seconds
+from src.transcript_lines import Line, parse_lines, strip_markers, ts_seconds
 
 _SPEAKER_ID = re.compile(r"\bspeaker\s+([a-z0-9]+)\b", re.IGNORECASE)
 _TERMINAL_PUNCT = (".", "!", "?", "…", '"', "”", "'", "’")
@@ -83,6 +84,8 @@ _DODGE_PRIOR_MASS_SK = str(_DODGE_PRIOR_MASS).replace(".", ",")  # decimal comma
 _IDENTITY_SENSITIVE = ("manipulation", "responsiveness")
 _SUBSTANTIVE_TURN_WORDS = 15
 _INTERJECTION_WORDS = 5
+# Fewer words than this inside a crosstalk region is backchannel ("áno", "hm").
+INTERRUPT_MIN_WORDS = 3
 _MAX_EVIDENCE = 5
 
 
@@ -193,6 +196,65 @@ def _close_turn(row: SpeakerStats | None, words: int) -> None:
         row.interjections += 1
 
 
+@dataclass
+class OverlapEntry:
+    entrant: str
+    holder: str
+    words: int  # entrant's words inside the region
+    took_floor: bool  # entrant has the next clean line after the region
+    ts: str
+
+
+def debate_lines(transcript: str, debate_start: str | None) -> list[Line]:
+    """Parsed transcript lines at or after `debate_start` (opening recap dropped)."""
+    lines = parse_lines(transcript)
+    if debate_start:
+        start = ts_seconds(debate_start)
+        lines = [ln for ln in lines if ln.seconds >= start]
+    return lines
+
+
+def overlap_entries(lines: list[Line]) -> list[OverlapEntry]:
+    """Cut-ins read from crosstalk regions (maximal runs of crosstalk lines).
+
+    The holder speaks the clean line before the region; a region with no clean
+    line before it is skipped. Every other speaker with at least
+    INTERRUPT_MIN_WORDS words in the region is an entrant.
+    """
+    out: list[OverlapEntry] = []
+    i = 0
+    while i < len(lines):
+        if not lines[i].crosstalk:
+            i += 1
+            continue
+        j = i
+        while j < len(lines) and lines[j].crosstalk:
+            j += 1
+        if i > 0:
+            holder = lines[i - 1].speaker
+            holder_key = _speaker_key(holder)
+            next_key = _speaker_key(lines[j].speaker) if j < len(lines) else None
+            entrants: dict[str, OverlapEntry] = {}
+            for ln in lines[i:j]:
+                key = _speaker_key(ln.speaker)
+                if key == holder_key:
+                    continue
+                entry = entrants.setdefault(
+                    key,
+                    OverlapEntry(
+                        entrant=ln.speaker,
+                        holder=holder,
+                        words=0,
+                        took_floor=key == next_key,
+                        ts=ln.ts,
+                    ),
+                )
+                entry.words += ln.words
+            out.extend(e for e in entrants.values() if e.words >= INTERRUPT_MIN_WORDS)
+        i = j
+    return out
+
+
 def transcript_speaker_stats(
     transcript: str, debate_start: str | None = None
 ) -> dict[str, SpeakerStats]:
@@ -206,10 +268,7 @@ def transcript_speaker_stats(
     transcript is reliably punctuated (most lines end with punctuation),
     otherwise ASR noise would inflate it.
     """
-    lines = parse_lines(transcript)
-    if debate_start:
-        start = ts_seconds(debate_start)
-        lines = [ln for ln in lines if ln.seconds >= start]
+    lines = debate_lines(transcript, debate_start)
     if not lines:
         return {}
     texts = [strip_markers(ln.text) for ln in lines]

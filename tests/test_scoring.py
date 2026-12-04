@@ -20,10 +20,14 @@ from src.report_models import (
     SpeakerRole,
 )
 from src.scoring import (
+    OverlapEntry,
     apply_deterministic_moderator_metrics,
+    debate_lines,
+    overlap_entries,
     score_report,
     transcript_speaker_stats,
 )
+from src.transcript_lines import parse_lines
 
 
 def _report(
@@ -505,3 +509,60 @@ def test_dodge_prior_mass_uses_decimal_comma() -> None:
     verdict = score_report(report, transcript="A [00:01]: " + "slovo " * 600 + "\n")
     detail = _discipline(_row(verdict, "A"), "responsiveness").detail
     assert "+ 0,3)" in detail and "+ 0.3)" not in detail
+
+
+def test_overlap_entry_counted_and_takes_floor() -> None:
+    lines = parse_lines(
+        "Hosť [00:00]: Rozpočet je v poriadku a deficit klesá.\n"
+        "Moderátor [00:05]: (cez seba) Ale to nie je pravda.\n"
+        "Moderátor [00:07]: Pýtam sa vás na dlh.\n"
+    )
+    assert overlap_entries(lines) == [
+        OverlapEntry(entrant="Moderátor", holder="Hosť", words=5, took_floor=True, ts="00:05")
+    ]
+
+
+def test_overlap_backchannel_not_counted() -> None:
+    lines = parse_lines(
+        "Hosť [00:00]: Rozpočet je v poriadku a deficit klesá.\n"
+        "Moderátor [00:05]: (cez seba) áno.\n"
+        "Hosť [00:07]: A dlh tiež klesá.\n"
+    )
+    assert overlap_entries(lines) == []
+
+
+def test_overlap_holder_own_crosstalk_not_counted() -> None:
+    lines = parse_lines(
+        "Hosť [00:00]: Rozpočet je v poriadku a deficit klesá.\n"
+        "Hosť [00:04]: (cez seba) a ešte k tomu dlhu poviem\n"
+        "Moderátor [00:07]: Ďakujem, ďalšia otázka.\n"
+    )
+    assert overlap_entries(lines) == []
+
+
+def test_overlap_region_at_start_skipped() -> None:
+    lines = parse_lines(
+        "Moderátor [00:00]: (cez seba) Dobrý večer všetkým divákom.\n"
+        "Hosť [00:02]: (cez seba) Dobrý večer, ďakujem za pozvanie.\n"
+        "Hosť [00:05]: Rozpočet je v poriadku.\n"
+    )
+    assert overlap_entries(lines) == []
+
+
+def test_overlap_region_two_entrants_words_summed() -> None:
+    lines = parse_lines(
+        "A [00:00]: Rozpočet je v poriadku.\n"
+        "B [00:02]: (cez seba) To nie je\n"
+        "C [00:03]: (cez seba) Pán kolega, nechajte ho\n"
+        "B [00:04]: (cez seba) pravda vôbec\n"
+        "C [00:06]: Takže k veci.\n"
+    )
+    assert overlap_entries(lines) == [
+        OverlapEntry(entrant="B", holder="A", words=5, took_floor=False, ts="00:02"),
+        OverlapEntry(entrant="C", holder="A", words=4, took_floor=True, ts="00:03"),
+    ]
+
+
+def test_debate_lines_drop_recap() -> None:
+    lines = debate_lines("A [00:10]: zostrih\nA [02:00]: jedna dva tri\n", "01:58")
+    assert [ln.ts for ln in lines] == ["02:00"]
