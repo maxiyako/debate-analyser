@@ -62,6 +62,9 @@ def test_apply_records_log_and_edit_ids() -> None:
     ]
     assert out[0].edit_ids == [0, 2]
     assert lines[0].text.startswith("Strana HLas")  # input is not mutated
+    assert out[0].raw_speaker == "Erik Tomáš"
+    assert out[0].span == (0, len(out[0].text))
+    assert {i: out[0].text[a:b] for i, (a, b) in out[0].edit_spans.items()} == {0: "HLAS", 2: "ľudí"}
 
 
 def test_split_turn_preserves_text_and_alternates_speakers() -> None:
@@ -79,8 +82,10 @@ def test_split_turn_preserves_text_and_alternates_speakers() -> None:
     assert " ".join(ln.text for ln in out) == lines[0].text
     assert all(ln.raw_no == 0 and ln.ts == "01:58" for ln in out)
     assert [ln.no for ln in out] == [0, 1, 2]
-    # Both cuts shaped every segment, so every segment carries both edit ids.
-    assert [ln.edit_ids for ln in out] == [[0, 1], [0, 1], [0, 1]]
+    # A segment carries only the cuts at its own two ends.
+    assert [ln.edit_ids for ln in out] == [[1], [0, 1], [0]]
+    assert all(ln.raw_speaker == "Moderátor" for ln in out)
+    assert [lines[0].text[a:b] for a, b in (ln.span for ln in out)] == [ln.text for ln in out]
     assert all(r.applied for r in log)
 
 
@@ -528,3 +533,41 @@ def test_named_moderator_intro_split_takes_tail_only_when_in_tail_owners() -> No
         "Zuzana Kovačič Hanzelová",
     ]
     assert clipped[1].text == "Ďakujem za pozvanie"
+
+
+def test_edit_spans_follow_later_edits_that_shift_the_text() -> None:
+    lines = parse_lines("Erik Tomáš [00:12]: HLas napl nela sľub pre ľudi.\n")
+    edits = [
+        TranscriptEdit(line_no=0, type=S, before="ľudi", after="ľudí"),
+        TranscriptEdit(line_no=0, type=WB, before="napl nela", after="naplnila"),
+    ]
+    out, _ = apply_corrections(lines, edits, NAMES, SPEAKERS)
+    assert out[0].text == "HLas naplnila sľub pre ľudí."
+    assert {i: out[0].text[a:b] for i, (a, b) in out[0].edit_spans.items()} == {
+        0: "ľudí",
+        1: "naplnila",
+    }
+
+
+def test_segment_edit_ids_do_not_leak_across_segments() -> None:
+    lines = parse_lines("Erik Tomáš [00:12]: Pre ľudi to robíme. Ja nesúhlasím s tým navrhom.\n")
+    edits = [
+        TranscriptEdit(line_no=0, type=S, before="ľudi", after="ľudí"),
+        TranscriptEdit(
+            line_no=0, type=EditType.SPLIT_TURN, before="Ja nesúhlasím", new_speaker="Marián Viskupič"
+        ),
+        TranscriptEdit(line_no=0, type=S, before="navrhom", after="návrhom"),
+    ]
+    out, log = apply_corrections(lines, edits, NAMES, SPEAKERS)
+    assert all(r.applied for r in log)
+    assert [(ln.speaker, ln.text) for ln in out] == [
+        ("Erik Tomáš", "Pre ľudí to robíme."),
+        ("Marián Viskupič", "Ja nesúhlasím"),
+        ("Erik Tomáš", "s tým návrhom."),
+    ]
+    assert [ln.edit_ids for ln in out] == [[0, 1], [1], [1, 2]]
+    assert all(ln.raw_speaker == "Erik Tomáš" for ln in out)
+    assert out[0].edit_spans == {0: (4, 8)}
+    assert {i: out[2].text[a:b] for i, (a, b) in out[2].edit_spans.items()} == {2: "návrhom"}
+    corrected_raw = "Pre ľudí to robíme. Ja nesúhlasím s tým návrhom."
+    assert [corrected_raw[a:b] for a, b in (ln.span for ln in out)] == [ln.text for ln in out]

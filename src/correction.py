@@ -172,6 +172,23 @@ def check_edit(
     return ""
 
 
+def spans_overlap(a: tuple[int, int], b: tuple[int, int]) -> bool:
+    """True when character ranges share a character; an empty range counts inside or on b's edge."""
+    if a[0] == a[1]:
+        return b[0] <= a[0] <= b[1]
+    return a[0] < b[1] and b[0] < a[1]
+
+
+def _shift_spans(spans: dict[int, tuple[int, int]], pos: int, old: int, new: int) -> None:
+    """Keep recorded edit ranges valid after text[pos:pos+old] became `new` characters long."""
+    delta, end = new - old, pos + old
+    for eid, (a, b) in spans.items():
+        if a >= end:
+            spans[eid] = (a + delta, b + delta)
+        elif b > pos:
+            spans[eid] = (min(a, pos), max(b + delta, pos + new))
+
+
 def apply_corrections(
     lines: list[Line],
     edits: list[TranscriptEdit],
@@ -183,6 +200,7 @@ def apply_corrections(
     work = [replace(ln, edit_ids=list(ln.edit_ids)) for ln in lines]
     log: list[EditResult] = []
     splits: dict[int, list[int]] = {}
+    spans: dict[int, dict[int, tuple[int, int]]] = {}
     for edit in edits:
         eid = len(log)
         if not 0 <= edit.line_no < len(work):
@@ -199,9 +217,13 @@ def apply_corrections(
         else:
             pos = _find_word(ln.text, edit.before)
             ln.text = ln.text[:pos] + edit.after + ln.text[pos + len(edit.before) :]
+            line_spans = spans.setdefault(edit.line_no, {})
+            _shift_spans(line_spans, pos, len(edit.before), len(edit.after))
+            line_spans[eid] = (pos, pos + len(edit.after))
 
     out: list[Line] = []
     for idx, ln in enumerate(work):
+        line_spans = spans.get(idx, {})
         cuts: list[tuple[int, int]] = []
         for eid in splits.get(idx, []):
             pos = _find_word(ln.text, log[eid].edit.before)
@@ -211,7 +233,14 @@ def apply_corrections(
             else:
                 cuts.append((pos, eid))
         if not cuts:
-            out.append(ln)
+            out.append(
+                replace(
+                    ln,
+                    raw_speaker=ln.speaker,
+                    span=(0, len(ln.text)),
+                    edit_spans=dict(line_spans),
+                )
+            )
             continue
         # Guest line: a foreign new_speaker takes only `before`; the tail
         # reverts to the guest unless another cut already sits at that end.
@@ -221,36 +250,50 @@ def apply_corrections(
             s.casefold()
             for s in (tail_owners if tail_owners is not None else {"Moderátor", "Záznam"})
         }
-        points: list[tuple[int, str]] = [
-            (pos, log[eid].edit.new_speaker) for pos, eid in cuts
+        points: list[tuple[int, str, int]] = [
+            (pos, log[eid].edit.new_speaker, eid) for pos, eid in cuts
         ]
         if ln.speaker.casefold() not in owners:
-            occupied = {p for p, _ in points}
+            occupied = {p for p, _, _ in points}
             for pos, eid in cuts:
                 edit = log[eid].edit
                 if edit.new_speaker == ln.speaker:
                     continue
                 end = pos + len(edit.before)
                 if end not in occupied:
-                    points.append((end, ln.speaker))
+                    points.append((end, ln.speaker, eid))
                     occupied.add(end)
         points.sort(key=lambda c: c[0])
-        split_ids = sorted(eid for _, eid in cuts)
-        base_ids = [i for i in ln.edit_ids if i not in set(split_ids)]
-        bounds = [0, *(p for p, _ in points), len(ln.text)]
-        speakers = [ln.speaker, *(who for _, who in points)]
-        # Every segment exists because of the cuts, the first one included: a
-        # quote from any of them depends on the split being right.
+        split_ids = {eid for _, eid in cuts}
+        base_ids = [i for i in ln.edit_ids if i not in split_ids]
+        bounds = [0, *(p for p, _, _ in points), len(ln.text)]
+        speakers = [ln.speaker, *(who for _, who, _ in points)]
+        cut_ids = [None, *(eid for _, _, eid in points), None]
+        # A segment depends on the cuts at its own two ends and on the edits
+        # that rewrote its own text, not on edits elsewhere in the raw line.
         for j, speaker in enumerate(speakers):
-            text = ln.text[bounds[j] : bounds[j + 1]].strip()
+            chunk = ln.text[bounds[j] : bounds[j + 1]]
+            text = chunk.strip()
             if not text:
                 continue
+            start = bounds[j] + len(chunk) - len(chunk.lstrip())
+            end = start + len(text)
+            own = {
+                eid: (max(a, start) - start, min(b, end) - start)
+                for eid, (a, b) in line_spans.items()
+                if spans_overlap((a, b), (start, end))
+            }
+            ids = {i for i in base_ids if i in own}
+            ids |= {i for i in (cut_ids[j], cut_ids[j + 1]) if i is not None}
             out.append(
                 replace(
                     ln,
                     speaker=speaker,
                     text=text,
-                    edit_ids=[*base_ids, *split_ids],
+                    edit_ids=sorted(ids),
+                    raw_speaker=ln.speaker,
+                    span=(start, end),
+                    edit_spans=own,
                 )
             )
     for i, ln in enumerate(out):

@@ -46,6 +46,9 @@ class Line:
     text: str
     raw_no: int | None = None
     edit_ids: list[int] = field(default_factory=list)
+    raw_speaker: str | None = None
+    span: tuple[int, int] | None = None
+    edit_spans: dict[int, tuple[int, int]] = field(default_factory=dict)
 
     @property
     def crosstalk(self) -> bool:
