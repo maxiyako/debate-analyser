@@ -51,6 +51,7 @@ _NON_CONTESTANT = re.compile(
     r"\b(moder[aá]tor|moderator|zostrih|dokr[uú]tka|z[aá]znam)\b",
     re.IGNORECASE,
 )
+_MODERATOR = re.compile(r"\bmoder[aá]tor\b", re.IGNORECASE)
 _DISCIPLINE_LABELS: dict[str, str] = {
     "truthfulness": "pravdivosť",
     "manipulation": "manipulácia a fauly",
@@ -172,6 +173,15 @@ def map_non_contestants(smap: SpeakerMap | None) -> list[str]:
         if entry.role != SpeakerRole.GUEST and entry.name and entry.name not in out:
             out.append(entry.name)
     return out
+
+
+def _is_moderator(name: str, smap: SpeakerMap | None) -> bool:
+    if _MODERATOR.search(name or ""):
+        return True
+    names = [
+        e.name for e in (smap.entries if smap else []) if e.role == SpeakerRole.MODERATOR and e.name
+    ]
+    return bool(names) and canonical_speaker(name, names) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -320,8 +330,11 @@ def apply_deterministic_moderator_metrics(
     report: AnalysisReport, transcript: str
 ) -> list[str]:
     """Replace LLM-estimated time shares/interruptions with computed values."""
-    start = report.speaker_map.debate_start if report.speaker_map else None
+    smap = report.speaker_map
+    start = smap.debate_start if smap else None
     stats = transcript_speaker_stats(transcript, start)
+    lines = debate_lines(transcript, start)
+    overlap = any(ln.crosstalk for ln in lines)
     if not stats:
         return []
     total = sum(s.words for s in stats.values())
@@ -335,16 +348,41 @@ def apply_deterministic_moderator_metrics(
         )
         for s in sorted(stats.values(), key=lambda r: -r.words)
     ]
-    interruptions = [
-        f"{s.speaker}: {s.interruptions_caused}"
-        for s in sorted(stats.values(), key=lambda r: -r.interruptions_caused)
-        if s.interruptions_caused > 0
-    ]
-    if interruptions:
-        report.moderator_audit.findings.append(
-            "Prerušenia (deterministický proxy — vstup do reči pred dokončením "
-            "vety): " + ", ".join(interruptions)
-        )
+    ranked = sorted(stats.values(), key=lambda r: -r.interruptions_caused)
+    if overlap:
+        entries = [
+            f"{s.speaker}: {s.interruptions_caused} (prevzal slovo {s.floor_takeovers})"
+            for s in ranked
+            if s.interruptions_caused > 0
+        ]
+        if entries:
+            report.moderator_audit.findings.append(
+                "Vstupy do cudzej reči (z prekrývajúcej sa reči, bez krátkych "
+                "prikývnutí): " + ", ".join(entries)
+            )
+        by_guest: dict[str, int] = {}
+        for e in overlap_entries(lines):
+            if _is_moderator(e.entrant, smap) and not _is_moderator(e.holder, smap):
+                guest = stats[_speaker_key(e.holder)].speaker
+                by_guest[guest] = by_guest.get(guest, 0) + 1
+        if by_guest:
+            report.moderator_audit.findings.append(
+                "Moderátor vstúpil do reči hostí: "
+                + ", ".join(
+                    f"{g}: {n}" for g, n in sorted(by_guest.items(), key=lambda kv: -kv[1])
+                )
+            )
+    else:
+        interruptions = [
+            f"{s.speaker}: {s.interruptions_caused}"
+            for s in ranked
+            if s.interruptions_caused > 0
+        ]
+        if interruptions:
+            report.moderator_audit.findings.append(
+                "Prerušenia (deterministický proxy — vstup do reči pred dokončením "
+                "vety): " + ", ".join(interruptions)
+            )
     clips = [
         s
         for s in stats.values()
@@ -358,9 +396,19 @@ def apply_deterministic_moderator_metrics(
                 for s in sorted(clips, key=lambda r: -r.words)
             )
         )
+    mode_note = (
+        "Interruptions (overlap mode): entries into another speaker's floor read "
+        f"from cross-talk regions, at least {INTERRUPT_MIN_WORDS} words "
+        "(backchannel excluded); a floor takeover is an entry followed by the "
+        "entrant's clean line."
+        if overlap
+        else "Interruptions (punctuation mode): a new turn after a line without "
+        "terminal punctuation, counted only when most lines are punctuated."
+    )
     return [
         "Moderator time shares and turns computed deterministically from "
-        "transcript word counts after the opening recap (LLM estimate replaced)."
+        "transcript word counts after the opening recap (LLM estimate replaced).",
+        mode_note,
     ]
 
 

@@ -614,3 +614,88 @@ def test_scoreboard_copies_floor_takeovers() -> None:
     verdict = score_report(_report(["A", "B"]), transcript=transcript)
     row = _row(verdict, "B")
     assert (row.interruptions_caused, row.floor_takeovers) == (1, 1)
+
+
+_AUDIT_OVERLAP = (
+    "Moderátor [00:00]: Pán Tomáš, aký je deficit?\n"
+    "Erik Tomáš [00:03]: Deficit klesá a rozpočet je v poriadku.\n"
+    "Moderátor [00:06]: (cez seba) Ale to predsa nie je pravda.\n"
+    "Moderátor [00:08]: Pán Viskupič, reagujte.\n"
+    "Marián Viskupič [00:10]: Deficit rastie, to je fakt.\n"
+    "Erik Tomáš [00:13]: (cez seba) To vôbec nie je pravda.\n"
+    "Marián Viskupič [00:15]: Nechajte ma dohovoriť, prosím.\n"
+)
+
+
+def test_audit_overlap_findings() -> None:
+    report = _report(["Erik Tomáš", "Marián Viskupič"])
+    notes = apply_deterministic_moderator_metrics(report, _AUDIT_OVERLAP)
+    findings = report.moderator_audit.findings
+    assert (
+        "Vstupy do cudzej reči (z prekrývajúcej sa reči, bez krátkych prikývnutí): "
+        "Moderátor: 1 (prevzal slovo 1), Erik Tomáš: 1 (prevzal slovo 0)"
+    ) in findings
+    assert "Moderátor vstúpil do reči hostí: Erik Tomáš: 1" in findings
+    assert not any(f.startswith("Prerušenia") for f in findings)
+    assert notes[-1].startswith("Interruptions (overlap mode)")
+
+
+def test_audit_moderator_sentence_needs_moderator_entries() -> None:
+    transcript = (
+        "Marián Viskupič [00:10]: Deficit rastie, to je fakt.\n"
+        "Erik Tomáš [00:13]: (cez seba) To vôbec nie je pravda.\n"
+        "Marián Viskupič [00:15]: Nechajte ma dohovoriť, prosím.\n"
+    )
+    report = _report(["Erik Tomáš", "Marián Viskupič"])
+    apply_deterministic_moderator_metrics(report, transcript)
+    findings = report.moderator_audit.findings
+    assert any(f.startswith("Vstupy do cudzej reči") for f in findings)
+    assert not any(f.startswith("Moderátor vstúpil") for f in findings)
+
+
+def test_audit_moderator_named_by_speaker_map() -> None:
+    report = _report(["Juraj Blanár"])
+    report.speaker_map = SpeakerMap(
+        status="ok",
+        source="cli",
+        entries=[
+            SpeakerMapEntry(label="A", name="Braňo Král", role=SpeakerRole.MODERATOR),
+            SpeakerMapEntry(label="B", name="Juraj Blanár", role=SpeakerRole.GUEST),
+        ],
+    )
+    transcript = (
+        "Juraj Blanár [00:00]: Slovensko nie je izolované.\n"
+        "Braňo Král [00:04]: (cez seba) Nie, máte priestor, ale\n"
+        "Braňo Král [00:06]: Poďme ďalej.\n"
+    )
+    apply_deterministic_moderator_metrics(report, transcript)
+    assert "Moderátor vstúpil do reči hostí: Juraj Blanár: 1" in report.moderator_audit.findings
+
+
+def test_audit_overlap_backchannel_only_writes_nothing() -> None:
+    transcript = (
+        "Erik Tomáš [00:03]: Deficit klesá a rozpočet je v poriadku.\n"
+        "Moderátor [00:06]: (cez seba) hm.\n"
+        "Erik Tomáš [00:08]: A dlh tiež.\n"
+    )
+    report = _report(["Erik Tomáš"])
+    apply_deterministic_moderator_metrics(report, transcript)
+    findings = report.moderator_audit.findings
+    assert not any(f.startswith(("Vstupy", "Moderátor vstúpil", "Prerušenia")) for f in findings)
+
+
+def test_audit_punctuation_mode_unchanged() -> None:
+    transcript = (
+        "Moderator [00:00]: Dobrý večer, vitajte v diskusii.\n"
+        "A [00:05]: Chcem povedať, že rozpočet\n"
+        "B [00:08]: To nie je pravda!\n"
+        "A [00:10]: Nechajte ma dohovoriť.\n"
+    )
+    report = _report(["A", "B"])
+    notes = apply_deterministic_moderator_metrics(report, transcript)
+    assert (
+        "Prerušenia (deterministický proxy — vstup do reči pred dokončením vety): B: 1"
+        in report.moderator_audit.findings
+    )
+    assert not any(f.startswith("Vstupy") for f in report.moderator_audit.findings)
+    assert notes[-1].startswith("Interruptions (punctuation mode)")
