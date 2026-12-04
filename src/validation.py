@@ -23,12 +23,13 @@ from typing import Callable
 
 from src.agents import AnalysisReport, Verdict, VerifiedFact
 from src.correction import negation_flip, number_tokens
+from src.grounding import ELLIPSIS_RE as _ELLIPSIS_RE
+from src.grounding import MIN_QUOTE_LEN, ground_quote
 from src.report_models import EditResult, EditType
-from src.transcript_lines import Line
+from src.transcript_lines import Line, parse_lines
 
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
 _QUOTE_RE = re.compile(r"[\"'„“”‚‘’«»]([^\"'„“”‚‘’«»]{6,})[\"'„“”‚‘’«»]")
-_ELLIPSIS_RE = re.compile(r"\s*(?:\.{2,}|…)\s*")
 
 # Domains that must NEVER back a verdict, even if they resolve and were
 # really returned by a search — dropped exactly like a fabricated URL.
@@ -67,7 +68,6 @@ _UA_HEADERS = {
     )
 }
 
-MIN_QUOTE_LEN = 8
 DEFAULT_MIN_RATIO = 0.6
 URL_CHECK_TIMEOUT = 6.0
 RAW_MIN_SIMILARITY = 0.85
@@ -127,9 +127,14 @@ def extract_quoted_spans(text: str) -> list[str]:
 
 
 def validate_facts(
-    facts: list[VerifiedFact], transcript: str
+    facts: list[VerifiedFact], lines: list[Line]
 ) -> tuple[list[VerifiedFact], list[str]]:
     """Drop facts whose supporting quote cannot be found in the transcript.
+
+    A fact with `quote_lines` must still ground on exactly those lines, which
+    catches a checker that rewrote the quote. Older facts are searched in every
+    speaker's runs: whether the right speaker said it is `enforce_attribution`'s
+    question, answered by a downgrade, not a removal.
 
     Facts without a `quote` at all are kept (older/legacy data) but flagged so
     they're visibly weaker evidence, without discarding useful reports.
@@ -144,7 +149,11 @@ def validate_facts(
             )
             kept.append(fact)
             continue
-        if quote_grounded(quote, transcript):
+        within = set(fact.quote_lines) if fact.quote_lines else None
+        speaker = fact.speaker if fact.quote_lines else None
+        if len(normalize(quote)) < MIN_QUOTE_LEN or ground_quote(
+            quote, lines, speaker, within=within
+        ):
             kept.append(fact)
         else:
             notes.append(
@@ -303,9 +312,13 @@ def validate_report(
     transcript: str,
     url_checker: Callable[[str], bool | None] = url_reachable,
     allowed_urls: set[str] | None = None,
+    *,
+    lines: list[Line] | None = None,
 ) -> AnalysisReport:
     """Strip hallucinated facts/evidence/sources from `report` before it's shipped."""
-    kept_facts, fact_notes = validate_facts(report.facts, transcript)
+    kept_facts, fact_notes = validate_facts(
+        report.facts, lines if lines is not None else parse_lines(transcript)
+    )
     report.facts = kept_facts
 
     _, source_notes = validate_fact_sources(

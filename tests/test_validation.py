@@ -16,6 +16,7 @@ from typing import Callable
 import requests
 
 from src.agents import AnalysisReport, BehavioralAnalysis, Civility, SpeakerTactics, Verdict, VerifiedFact
+from src.transcript_lines import parse_lines
 from src.validation import (
     extract_quoted_spans,
     quote_grounded,
@@ -223,7 +224,7 @@ class TestValidateFactSources:
 class TestValidateFacts:
     def test_grounded_fact_is_kept(self, transcript: str) -> None:
         fact = make_fact("The debt is rising faster than under previous governments.", REAL_QUOTE_DEBT)
-        kept, notes = validate_facts([fact], transcript)
+        kept, notes = validate_facts([fact], parse_lines(transcript))
         assert kept == [fact]
         assert notes == []
 
@@ -233,14 +234,14 @@ class TestValidateFacts:
             HALLUCINATED_QUOTE_ZELENSKYY,
             verdict=Verdict.FALSE,
         )
-        kept, notes = validate_facts([fact], transcript)
+        kept, notes = validate_facts([fact], parse_lines(transcript))
         assert kept == []
         assert len(notes) == 1
         assert "hallucinated" in notes[0] or "ungrounded" in notes[0]
 
     def test_fact_without_quote_is_kept_but_flagged(self, transcript: str) -> None:
         fact = make_fact("Some claim with no supporting quote.", "")
-        kept, notes = validate_facts([fact], transcript)
+        kept, notes = validate_facts([fact], parse_lines(transcript))
         assert kept == [fact]
         assert len(notes) == 1
         assert "no supporting quote" in notes[0]
@@ -248,7 +249,7 @@ class TestValidateFacts:
     def test_mixed_batch_keeps_only_grounded_facts(self, transcript: str) -> None:
         good = make_fact("Grounded claim.", REAL_QUOTE_DEBT)
         bad = make_fact("Hallucinated claim.", HALLUCINATED_QUOTE_UNRELATED)
-        kept, notes = validate_facts([good, bad], transcript)
+        kept, notes = validate_facts([good, bad], parse_lines(transcript))
         assert kept == [good]
         assert len(notes) == 1
 
@@ -330,3 +331,31 @@ class TestValidateReport:
         assert len(result.facts) == 1
         assert result.facts[0].sources == [REAL_SOURCE_URL]
         assert any("dead/fabricated source URL" in note for note in result.critic_notes)
+
+
+ADJACENT = (
+    "Michal Šimečka [11:42]: pretože od apríla ste nebol\n"
+    "Michal Šimečka [11:46]: (cez seba) na zasadnutí európskych ministrov zahraničných vecí\n"
+    "Braňo Král [11:50]: Pán Blanár, môžete reagovať.\n"
+)
+ADJ_QUOTE = "od apríla ste nebol na zasadnutí európskych ministrov"
+
+
+class TestValidateFactsOnLines:
+    def test_quote_across_adjacent_lines_is_kept(self) -> None:
+        fact = make_fact("c", ADJ_QUOTE)
+        kept, notes = validate_facts([fact], parse_lines(ADJACENT))
+        assert kept == [fact] and notes == []
+
+    def test_quote_on_its_recorded_lines_is_kept(self) -> None:
+        fact = make_fact("c", ADJ_QUOTE)
+        fact.speaker, fact.quote_lines = "Michal Šimečka", [0, 1]
+        kept, _ = validate_facts([fact], parse_lines(ADJACENT))
+        assert kept == [fact]
+
+    def test_quote_no_longer_on_its_recorded_lines_is_dropped(self) -> None:
+        fact = make_fact("c", ADJ_QUOTE)
+        fact.speaker, fact.quote_lines = "Michal Šimečka", [2]
+        kept, notes = validate_facts([fact], parse_lines(ADJACENT))
+        assert kept == []
+        assert "Removed ungrounded/hallucinated claim" in notes[0]
