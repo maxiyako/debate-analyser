@@ -160,15 +160,17 @@ def _all_dodged(prompt: str) -> QuestionClassification:
 def test_classification_is_validated_against_the_answer() -> None:
     items = extract_question_candidates(LINES, "Moderátor", GUESTS)
     notes = classify_questions(items, llm=_all_dodged)
-    assert [i.outcome for i in items] == [DODGED, INTERRUPTED, ANSWERED]
+    # The 1-word "Uvidíme." is a short evasion, quoted whole: a dodge, not a cut-off.
+    assert [i.outcome for i in items] == [DODGED, DODGED, ANSWERED]
     assert items[0].evidence[0].startswith("[00:12] otázka:")
     assert "garantujem" in items[0].evidence[1]
     assert len(notes) == 1 and "#3" in notes[0]
     assert question_counts(items) == {
-        "received": 3, "challenging": 3, "interrupted": 1, "dodged": 1, "partial": 0,
+        "received": 3, "challenging": 3, "interrupted": 0, "dodged": 2, "partial": 0,
     }
     assert render_dodges(items) == [
-        "[00:12] Pán Viskupič, zvýšite dane, áno alebo nie? → dodged: odbočil"
+        "[00:12] Pán Viskupič, zvýšite dane, áno alebo nie? → dodged: odbočil",
+        "[00:40] A vy, koľko to bude stáť? → dodged: ",
     ]
 
 
@@ -249,7 +251,7 @@ def test_invalid_enum_value_voids_only_its_own_item() -> None:
 
     notes = classify_questions(items, llm=fake)
     assert items[0].kind == OPEN and items[0].outcome is None
-    assert items[1].outcome == INTERRUPTED  # 1-word answer, counted as challenging
+    assert items[1].outcome == ANSWERED  # dodge without a quote; counted as challenging
     assert items[2].kind == OPEN and items[2].outcome is None
     assert question_counts(items)["challenging"] == 1
     assert [n for n in notes if "#1" in n] and [n for n in notes if "#3" in n]
@@ -270,3 +272,34 @@ def test_grounded_partial_is_counted_and_rendered() -> None:
     assert render_dodges(items) == [
         "[00:12] Pán Viskupič, zvýšite dane, áno alebo nie? → partial: čiastočne"
     ]
+
+
+def test_legacy_candidates_carry_source_end_and_cut_evidence() -> None:
+    items = extract_question_candidates(LINES, "Moderátor", GUESTS)
+    assert {i.source for i in items} == {"legacy"}
+    assert items[0].ended_by == "Moderátor [00:40]: A vy, koľko to bude stáť?"
+    assert items[2].ended_by == ""
+    assert [i.cut_evidence for i in items] == [False, False, False]
+
+
+def test_legacy_short_answer_is_not_forced_to_interrupted() -> None:
+    items = extract_question_candidates(LINES, "Moderátor", GUESTS)
+
+    def fake(prompt: str) -> QuestionClassification:
+        return QuestionClassification(items=[
+            ClassifiedQuestion(id=1, kind=CH, outcome=ANSWERED),
+            ClassifiedQuestion(id=2, kind=CH, outcome=INTERRUPTED),
+            ClassifiedQuestion(id=3, kind=CH, outcome=ANSWERED),
+        ])
+
+    notes = classify_questions(items, llm=fake)
+    assert items[1].answer_words == 1 and items[1].outcome == ANSWERED
+    assert notes == ["Question audit: #2 [00:40] interrupted without cut evidence -> answered"]
+
+
+def test_legacy_prompt_keeps_kind_and_gains_short_answer_rule() -> None:
+    from src.questions import build_question_prompt
+
+    prompt = build_question_prompt(extract_question_candidates(LINES, "Moderátor", GUESTS))
+    assert "- challenging:" in prompt
+    assert "Length is not evidence of evasion" in prompt
