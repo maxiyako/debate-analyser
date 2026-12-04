@@ -62,3 +62,17 @@ def test_stored_reports_still_load() -> None:
         pytest.skip("no local reports")
     for p in paths:
         AnalysisReport.model_validate(json.loads(p.read_text(encoding="utf-8")))
+
+
+def test_grounding_fields_default_empty_and_reach_the_fact() -> None:
+    c = ExtractedClaim(id=1, claim="c", speaker="X", quote="q")
+    assert (c.quote_lines, c.grounding, c.quote_extracted) == ([], "", "")
+    f = VerifiedFact(claim="c", speaker="X", verdict=Verdict.TRUE)
+    assert (f.quote_lines, f.grounding, f.quote_extracted) == ([], "", "")
+    c.quote_lines, c.grounding, c.quote_extracted = [3, 4], "requoted", "pôvodná citácia"
+    facts, _ = reconcile_checks(ExtractedClaims(claims=[c]), None, None, set())
+    assert (facts[0].quote_lines, facts[0].grounding, facts[0].quote_extracted) == (
+        [3, 4],
+        "requoted",
+        "pôvodná citácia",
+    )

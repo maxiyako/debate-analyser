@@ -384,6 +384,9 @@ def _build_fact(
         interpretation=claim.interpretation,
         not_asserted=list(claim.not_asserted),
         claim_extracted=claim.claim_extracted,
+        quote_lines=list(claim.quote_lines),
+        grounding=claim.grounding,
+        quote_extracted=claim.quote_extracted,
         category=claim.category,
     )
 

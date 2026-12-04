@@ -249,6 +249,18 @@ class VerifiedFact(BaseModel):
         default="",
         description="Original extracted claim text when the interpretation rewrote it (set in code).",
     )
+    quote_lines: list[int] = Field(
+        default_factory=list,
+        description="Transcript line numbers the quote came from (set in code).",
+    )
+    grounding: str = Field(
+        default="",
+        description="How the quote was grounded: line, joined, parts or requoted (set in code).",
+    )
+    quote_extracted: str = Field(
+        default="",
+        description="Original extracted quote when grounding replaced it (set in code).",
+    )
     category: ClaimCategory | None = None
 
 
@@ -435,6 +447,18 @@ class ExtractedClaim(BaseModel):
     related_claim_ids: list[int] = Field(
         default_factory=list,
         description="Set in code by the interpretation pass; leave empty.",
+    )
+    quote_lines: list[int] = Field(
+        default_factory=list,
+        description="Set in code by quote grounding; leave empty.",
+    )
+    grounding: str = Field(
+        default="",
+        description="Set in code by quote grounding; leave empty.",
+    )
+    quote_extracted: str = Field(
+        default="",
+        description="Set in code by quote grounding; leave empty.",
     )
 
 

@@ -81,6 +81,10 @@ class ClaimReadings(BaseModel):
 
 def locate_window(lines: list[Line], claim: ExtractedClaim, size: int) -> str:
     """Transcript lines around the line where the quote starts; empty when not found."""
+    if claim.quote_lines:
+        at = next((i for i, ln in enumerate(lines) if ln.no == claim.quote_lines[0]), -1)
+        if at >= 0:
+            return format_lines(lines[max(0, at - size) : at + size + 1])
     probe = " ".join((claim.quote or "").split()[:_PROBE_WORDS])
     if not probe:
         return ""

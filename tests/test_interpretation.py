@@ -330,3 +330,10 @@ def test_run_interpretation_failure_restores_claims(monkeypatch) -> None:
     assert c.claim.startswith("Zrušenie transakčnej dane prešlo v")
     assert c.claim_extracted == ""
     assert any("Interpretation failed" in n and "boom" in n for n in notes)
+
+
+def test_window_anchors_on_the_grounded_line_without_searching() -> None:
+    c = claim(quote="qqq zzz xxx www vvv kkk", quote_lines=[4])
+    w = locate_window(LINES, c, size=1)
+    assert "Michal Šimečka [09:04]" in w and "Michal Šimečka [09:12]" in w and "[09:20]" in w
+    assert "[08:58]" not in w
