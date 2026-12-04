@@ -4,6 +4,10 @@
 
 Establishes the evidence-quality baseline for the CURRENT pipeline before any
 change lands, and scores every later run against it.
+
+    python -m src.eval guard-replay --only 617000
+
+Re-runs the attribution guard on stored reports without any LLM call.
 """
 
 from __future__ import annotations
@@ -352,6 +356,121 @@ def interruption_summary(transcript: str, debate_start: str | None) -> dict:
     }
 
 
+GUARD_REASONS = (
+    "citácia je príliš krátka na overenie",
+    "nepotvrdené priradenie rečníka",
+    "citácia len z prekrývajúcej sa reči",
+    "citácia sa nezhoduje s pôvodným prepisom",
+    "verdikt závisí od opravy prepisu",
+    "číslo alebo zápor v citácii chýba v pôvodnom prepise",
+)
+_DOWNGRADE_NOTE = re.compile(r'^Downgraded (\w+)->Unverified \((.+?)\): "(.*)"$', re.DOTALL)
+
+
+def guard_originals(notes: list[str]) -> dict[str, str]:
+    """Claim prefix -> verdict before the attribution guard downgraded it."""
+    out: dict[str, str] = {}
+    for note in notes:
+        m = _DOWNGRADE_NOTE.match(note)
+        if m and m.group(2) in GUARD_REASONS:
+            out.setdefault(m.group(3), m.group(1))
+    return out
+
+
+def episode_lines(ep: str, payload: dict, transcripts_dir: Path):
+    """Raw and corrected lines as the pipeline saw them, rebuilt from the stored edits."""
+    from src.agents import _allowed_names
+    from src.briefing import DebateBriefing
+    from src.correction import apply_corrections
+    from src.report_models import EditResult, SpeakerMap
+    from src.speakers import CLIP_NAME, apply_speaker_map
+    from src.transcript_lines import format_lines, parse_lines
+    from src.validation import name_words
+
+    smap = SpeakerMap.model_validate(payload["speaker_map"])
+    briefing = DebateBriefing.model_validate(payload["briefing"]) if payload.get("briefing") else None
+    named = apply_speaker_map((transcripts_dir / f"{ep}.txt").read_text(encoding="utf-8"), smap)
+    raw = parse_lines(named)
+    stored = [
+        EditResult.model_validate(x)
+        for x in json.loads((transcripts_dir / f"{ep}.corrections.json").read_text(encoding="utf-8"))
+    ]
+    names = _allowed_names(smap, briefing)
+    corrected, log = apply_corrections(
+        raw,
+        [r.edit for r in stored],
+        names,
+        {e.name for e in smap.entries},
+        tail_owners={smap.moderator() or "Moderátor", CLIP_NAME},
+    )
+    cpath = transcripts_dir / f"{ep}.corrected.txt"
+    matches = (
+        format_lines(corrected) == cpath.read_text(encoding="utf-8").strip() + "\n"
+        if cpath.exists()
+        else None
+    )
+    return raw, corrected, log, name_words(names), matches
+
+
+def guard_replay(ep: str, reports_dir: Path, transcripts_dir: Path) -> dict:
+    """Undo attribution downgrades on a stored report, run the guard again, list what changed."""
+    from src.validation import enforce_attribution
+
+    payload = json.loads((reports_dir / f"{ep}.json").read_text(encoding="utf-8"))
+    facts = [VerifiedFact.model_validate(f) for f in payload.get("facts", [])]
+    stored = [f.verdict for f in facts]
+    originals = guard_originals(payload.get("critic_notes", []))
+    for f in facts:
+        orig = originals.get(f.claim[:120])
+        if f.verdict == Verdict.UNVERIFIED and orig:
+            f.verdict = Verdict(orig)
+            for reason in GUARD_REASONS:
+                f.rationale = f.rationale.removesuffix(f" [{reason}]").removesuffix(f"[{reason}]")
+    restored = [f.verdict for f in facts]
+    raw, corrected, log, risky, matches = episode_lines(ep, payload, transcripts_dir)
+    notes = enforce_attribution(facts, corrected, raw, log, risky_words=risky)
+    reasons = {m.group(3): m.group(2) for n in notes if (m := _DOWNGRADE_NOTE.match(n))}
+    applied = {r.id: r for r in log if r.applied}
+
+    def row(i: int, f: VerifiedFact) -> dict:
+        return {
+            "index": i,
+            "speaker": f.speaker,
+            "claim": f.claim[:120],
+            "stored": stored[i].value,
+            "original": restored[i].value,
+            "replayed": f.verdict.value,
+            "reason": reasons.get(f.claim[:120], ""),
+        }
+
+    changes = [row(i, f) for i, f in enumerate(facts) if f.verdict != stored[i]]
+    true_downgrades = [
+        row(i, f)
+        for i, f in enumerate(facts)
+        if restored[i] == Verdict.TRUE and f.verdict == Verdict.UNVERIFIED
+    ]
+    edit_downgrades = [
+        {
+            **row(i, f),
+            "edits": [
+                f"#{e} {applied[e].edit.type.value}: {applied[e].edit.before!r} -> "
+                f"{applied[e].edit.after or applied[e].edit.new_speaker!r}"
+                for e in f.transcript_edits
+            ],
+        }
+        for i, f in enumerate(facts)
+        if reasons.get(f.claim[:120]) == "verdikt závisí od opravy prepisu"
+    ]
+    return {
+        "episode": ep,
+        "transcript_matches": matches,
+        "changes": changes,
+        "true_downgrades": true_downgrades,
+        "edit_downgrades": edit_downgrades,
+        "notes": notes,
+    }
+
+
 @click.group()
 def cli() -> None:
     """Evaluation tools."""
@@ -605,6 +724,48 @@ def interruptions(
                 for ln in lines[max(0, idx - 2) : idx + 3]:
                     click.echo(f"    {ln.speaker} [{ln.ts}]: {ln.text[:160]}")
         click.echo("")
+
+
+@cli.command("guard-replay")
+@click.option("--reports", "reports_dir", type=click.Path(path_type=Path, exists=True), default=Path("data/reports"))
+@click.option("--transcripts", "transcripts_dir", type=click.Path(path_type=Path, exists=True), default=Path("data/transcripts"))
+@click.option("--out", "out_path", type=click.Path(path_type=Path), default=Path("data/eval/guard_replay.json"))
+@click.option("--only", multiple=True, help="Episode id(s); default every report with a raw transcript and corrections.")
+def guard_replay_cmd(reports_dir: Path, transcripts_dir: Path, out_path: Path, only: tuple[str, ...]) -> None:
+    """Re-run the attribution guard on stored reports (no LLM) and print changed verdicts."""
+    eps = list(only) or sorted(
+        p.stem
+        for p in reports_dir.glob("*.json")
+        if (transcripts_dir / f"{p.stem}.txt").exists()
+        and (transcripts_dir / f"{p.stem}.corrections.json").exists()
+    )
+    results = []
+    for ep in eps:
+        payload = json.loads((reports_dir / f"{ep}.json").read_text(encoding="utf-8"))
+        if not payload.get("speaker_map"):
+            click.echo(f"== {ep}: skipped (no speaker map)")
+            continue
+        res = guard_replay(ep, reports_dir, transcripts_dir)
+        results.append(res)
+        click.echo(
+            f"== {ep}: {len(res['changes'])} changed, "
+            f"{len(res['edit_downgrades'])} edit downgrades left, "
+            f"{len(res['true_downgrades'])} True -> Unverified"
+        )
+        if res["transcript_matches"] is False:
+            click.echo("  ! rebuilt transcript differs from the stored .corrected.txt")
+        for c in res["changes"]:
+            click.echo(
+                f"  #{c['index']} {c['speaker']}: {c['stored']} -> {c['replayed']} "
+                f"({c['reason'] or 'kept'}) {c['claim'][:80]}"
+            )
+        for d in res["edit_downgrades"]:
+            click.echo(f"  edit downgrade #{d['index']}: " + "; ".join(d["edits"]))
+        for t in res["true_downgrades"]:
+            click.echo(f"  TRUE -> Unverified #{t['index']} ({t['reason']}): {t['claim'][:80]}")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+    click.echo(f"Written: {out_path}")
 
 
 if __name__ == "__main__":
