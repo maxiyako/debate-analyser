@@ -66,3 +66,9 @@ def test_overlap_settings_defaults() -> None:
     assert s.overlap_assign_min_sim == 0.3
     assert s.enroll_max_seconds == 30.0
     assert s.enroll_min_seconds == 3.0
+
+
+def test_question_extraction_settings_default() -> None:
+    s = _settings()
+    assert s.question_extract_enabled is False
+    assert s.question_extract_batch == 25

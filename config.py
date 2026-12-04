@@ -66,6 +66,12 @@ class Settings(BaseSettings):
     # concrete lead) claims. 0 disables the manager.
     factcheck_manager_rounds: int = 3
 
+    # Question audit (findings 1, 8): an LLM lists the moderator's asks per turn,
+    # code grounds and windows them. Off until `src.eval questions-replay` passes
+    # the spec acceptance. Uses judge_model.
+    question_extract_enabled: bool = False
+    question_extract_batch: int = 25  # moderator turns per extraction call
+
     # Hugging Face
     huggingface_token: str | None = None
     # Fail fast when diarization can't run (no HF token); otherwise the whole

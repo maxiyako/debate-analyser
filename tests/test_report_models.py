@@ -45,3 +45,14 @@ def test_new_fact_and_timeshare_fields_default() -> None:
     assert fact.quote_raw == "" and fact.timestamp == "" and fact.transcript_edits == []
     assert TimeShare(speaker="A").turns == 0
     assert CorrectedTranscript(text="x").log == []
+
+
+def test_question_item_audit_fields_default_and_old_items_load() -> None:
+    old = QuestionItem.model_validate(
+        {"id": 1, "timestamp": "01:00", "addressee": "A", "question": "Q?", "kind": "challenging"}
+    )
+    assert (old.demand, old.repeats, old.cut_evidence, old.source) == ("", [], False, "extract")
+    q = QuestionItem(id=1, timestamp="01:00", addressee="A", question="Q?", ended_by="Moderátor [01:05]: Ďalej.")
+    dumped = q.model_dump()
+    assert "ended_by" not in dumped
+    assert {"demand", "repeats", "cut_evidence", "source"} <= dumped.keys()

@@ -113,6 +113,11 @@ class QuestionItem(BaseModel):
     outcome: QuestionOutcome | None = None
     evidence: list[str] = Field(default_factory=list)
     reason: str = ""
+    demand: str = ""
+    repeats: list[str] = Field(default_factory=list)
+    cut_evidence: bool = False
+    source: str = "extract"
+    ended_by: str = Field(default="", exclude=True)
 
 
 class ClaimFunnel(BaseModel):
