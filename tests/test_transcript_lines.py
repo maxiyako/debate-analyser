@@ -31,3 +31,12 @@ def test_strip_markers_variants() -> None:
 def test_ts_seconds() -> None:
     assert ts_seconds("01:58") == 118
     assert ts_seconds("1:00:00") == 3600
+
+
+def test_spoken_tokens_skip_markers_and_keep_offsets() -> None:
+    from src.transcript_lines import spoken_tokens
+
+    text = "(cez seba) Slovensko malo 0,3"
+    toks = spoken_tokens(text)
+    assert [t for t, _, _ in toks] == ["slovensko", "malo", "0", "3"]
+    assert [text[a:b] for _, a, b in toks] == ["Slovensko", "malo", "0", "3"]
