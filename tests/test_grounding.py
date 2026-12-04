@@ -139,3 +139,95 @@ def test_within_restricts_lines_and_none_speaker_searches_everyone() -> None:
     assert ground_quote(quote, TIMED, TOMAS, within={0}) is not None
     g = ground_quote("Konsolidácia zobrala rodinám 858 eur", TIMED, None)
     assert g is not None and g.line_nos == [3]
+
+from src.agents import ExtractedClaim  # noqa: E402
+from src.grounding import Requote, RequoteBatch, candidate_windows, ground_claims  # noqa: E402
+
+GROWTH_QUOTE = "Slovensko malo v ročný rast v V minulom 0,3"
+
+
+def _claim(cid: int, quote: str, speaker: str = SIM, claim: str = "Slovensko malo minulý rok rast 0,3 %.") -> ExtractedClaim:
+    return ExtractedClaim(id=cid, claim=claim, speaker=speaker, quote=quote)
+
+
+def _claims() -> list[ExtractedClaim]:
+    return [
+        _claim(1, GROWTH_QUOTE),
+        _claim(2, "Ekonomika Slovenska vlani rástla iba o tri desatiny percenta"),
+        _claim(3, "nezamestnanosť je najnižšia v histórii", claim="Nezamestnanosť je najnižšia v histórii."),
+        _claim(4, "Premiér dnes ráno podpísal novú zmluvu s Bruselom", claim="Premiér podpísal zmluvu."),
+    ]
+
+
+def _fake(prompts: list[str]):
+    def llm(prompt: str) -> RequoteBatch:
+        prompts.append(prompt)
+        return RequoteBatch(
+            items=[
+                Requote(claim_id=2, excerpt=GROWTH_QUOTE),
+                Requote(claim_id=3, excerpt="none"),
+                Requote(claim_id=4, excerpt="none"),
+            ]
+        )
+
+    return llm
+
+
+def test_ground_claims_joins_requotes_and_drops_before_checking() -> None:
+    claims = _claims()
+    prompts: list[str] = []
+    kept, notes = ground_claims(claims, GROWTH, requote_llm=_fake(prompts))
+    assert [c.id for c in kept] == [1, 2]
+    one, two = kept
+    assert (one.grounding, one.quote_lines, one.quote) == ("joined", [1, 3, 4, 6], GROWTH_QUOTE)
+    assert one.quote_extracted == ""
+    assert two.grounding == "requoted" and two.quote == GROWTH_QUOTE
+    assert two.quote_extracted == "Ekonomika Slovenska vlani rástla iba o tri desatiny percenta"
+    assert notes[0].startswith("Quote grounding: 0 line, 1 joined, 0 parts, 1 requoted, 2 removed")
+    assert any(n.startswith('Requoted claim #2: "Ekonomika') for n in notes)
+    assert any(
+        n.startswith("Removed claim #3 before checking: quote matches only Juraj Blanár's words")
+        for n in notes
+    )
+    assert any(
+        n.startswith("Removed claim #4 before checking: quote matches nothing said by Michal Šimečka")
+        for n in notes
+    )
+    assert len(prompts) == 1
+    assert "CLAIM 2" in prompts[0] and "CLAIM 1" not in prompts[0]
+
+
+def test_requote_excerpt_that_does_not_ground_is_dropped() -> None:
+    claims = [_claim(2, "Ekonomika Slovenska vlani rástla iba o tri desatiny percenta")]
+    kept, notes = ground_claims(
+        claims,
+        GROWTH,
+        requote_llm=lambda p: RequoteBatch(items=[Requote(claim_id=2, excerpt="Slovensko rástlo rýchlo")]),
+    )
+    assert kept == []
+    assert any("Removed claim #2 before checking" in n for n in notes)
+
+
+def test_failed_requote_call_drops_every_ungrounded_claim() -> None:
+    def boom(prompt: str) -> RequoteBatch:
+        raise RuntimeError("vertex down")
+
+    kept, notes = ground_claims(_claims(), GROWTH, requote_llm=boom)
+    assert [c.id for c in kept] == [1]
+    assert any(n.startswith("Requote call failed (vertex down); 3 ungrounded") for n in notes)
+
+
+def test_llm_written_grounding_fields_are_reset() -> None:
+    c = _claim(1, GROWTH_QUOTE)
+    c.quote_lines, c.grounding, c.quote_extracted = [42], "line", "invented"
+    ground_claims([c], GROWTH, requote_llm=_fake([]))
+    assert (c.quote_lines, c.grounding, c.quote_extracted) == ([1, 3, 4, 6], "joined", "")
+
+
+def test_candidate_windows_prefer_lines_with_the_claims_numbers() -> None:
+    c = _claim(2, "Ekonomika Slovenska vlani rástla iba o tri desatiny percenta")
+    windows = candidate_windows(c, GROWTH, speaker_runs(GROWTH))
+    assert 1 <= len(windows) <= 3
+    assert any(ln.text == "0,3" for ln in windows[0])
+    assert all(ln.speaker == SIM for w in windows for ln in w)
+    assert all(len(w) <= 12 for w in windows)

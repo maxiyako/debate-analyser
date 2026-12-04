@@ -13,8 +13,16 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import TYPE_CHECKING, Callable
 
-from src.transcript_lines import Line, Run, speaker_runs, spoken_tokens, strip_markers
+from pydantic import BaseModel, Field
+
+from src.correction import number_tokens
+from src.transcript_lines import Line, Run, format_lines, speaker_runs, spoken_tokens, strip_markers
+
+if TYPE_CHECKING:
+    from config import Settings
+    from src.agents import ExtractedClaim
 
 MIN_QUOTE_LEN = 8
 GROUND_MIN_RATIO = 0.80
@@ -214,3 +222,157 @@ def ground_quote(
 ) -> Grounding | None:
     found = explain_quote(quote, lines, speaker, within=within, diagnose=False)
     return found if isinstance(found, Grounding) else None
+
+
+REQUOTE_WINDOWS = 3
+REQUOTE_WINDOW_LINES = 12
+
+
+class Requote(BaseModel):
+    claim_id: int
+    excerpt: str = Field(description='Words copied exactly from one window, or "none".')
+
+
+class RequoteBatch(BaseModel):
+    items: list[Requote] = Field(default_factory=list)
+
+
+def candidate_windows(claim: ExtractedClaim, lines: list[Line], runs: list[Run]) -> list[list[Line]]:
+    """Slices of the speaker's own runs where the claim may have been said.
+
+    Lines sharing the claim's number tokens rank first, then lines most similar
+    to the failed quote. Each run gives at most one window.
+    """
+    from src.validation import best_window
+
+    by_no = {ln.no: ln for ln in lines}
+    nums = set(number_tokens(f"{claim.claim} {claim.quote}"))
+    scored: list[tuple[int, float, int, int]] = []
+    for r_i, run in enumerate(runs):
+        if run.speaker != claim.speaker:
+            continue
+        for k, no in enumerate(run.line_nos):
+            text = strip_markers(by_no[no].text)
+            shared = len(nums & set(number_tokens(text)))
+            ratio, _ = best_window(claim.quote, text)
+            if shared or ratio:
+                scored.append((shared, ratio, r_i, k))
+    scored.sort(key=lambda s: (-s[0], -s[1], s[2], s[3]))
+    windows: list[list[Line]] = []
+    used: set[int] = set()
+    for _, _, r_i, k in scored:
+        if r_i in used:
+            continue
+        used.add(r_i)
+        nos = runs[r_i].line_nos
+        lo = max(0, min(k - REQUOTE_WINDOW_LINES // 2, len(nos) - REQUOTE_WINDOW_LINES))
+        windows.append([by_no[n] for n in nos[lo : lo + REQUOTE_WINDOW_LINES]])
+        if len(windows) == REQUOTE_WINDOWS:
+            break
+    return windows
+
+
+_REQUOTE_RULES = (
+    "Each CLAIM below comes from a Slovak TV debate, but its QUOTE does not match "
+    "the transcript. Find where the speaker says what the claim states in that "
+    "claim's WINDOWS and copy those words exactly: same words, same order, no "
+    "paraphrase, nothing added or left out. The excerpt may run across "
+    "consecutive lines of one window; join them with a space and leave out "
+    "labels and timestamps. Copy from one window only. If no window contains "
+    'the claim, the excerpt is "none".\n'
+)
+
+
+def build_requote_prompt(claims: list[ExtractedClaim], windows: dict[int, list[list[Line]]]) -> str:
+    blocks = []
+    for c in claims:
+        shown = "\n".join(
+            f"WINDOW {k}:\n{format_lines(w).rstrip()}" for k, w in enumerate(windows[c.id], 1)
+        )
+        blocks.append(f"CLAIM {c.id} ({c.speaker}): {c.claim}\nQUOTE: {c.quote}\n{shown}")
+    return f"{_REQUOTE_RULES}\n" + "\n\n".join(blocks)
+
+
+def _apply(claim: ExtractedClaim, g: Grounding) -> None:
+    claim.quote = g.text
+    claim.quote_lines = list(g.line_nos)
+    claim.grounding = g.kind.value
+
+
+def _removal_note(claim: ExtractedClaim, miss: GroundingMiss) -> str:
+    why = {
+        MissReason.SHORT: "quote is too short to locate",
+        MissReason.NOTHING: f"quote matches nothing said by {claim.speaker}",
+        MissReason.OTHER_SPEAKER: f"quote matches only {miss.other_speaker}'s words",
+        MissReason.SPAN: f"quote parts are more than {MAX_PARTS_SPAN_S} s apart",
+    }[miss.reason]
+    return f'Removed claim #{claim.id} before checking: {why}: "{claim.claim[:120]}"'
+
+
+def ground_claims(
+    claims: list[ExtractedClaim],
+    lines: list[Line],
+    *,
+    requote_llm: Callable[[str], RequoteBatch],
+) -> tuple[list[ExtractedClaim], list[str]]:
+    """Replace each claim's quote with the transcript's own words; drop claims that have none.
+
+    Runs before selection, so a removed claim is never checked. Claims that do
+    not ground get one batched requote call; a returned excerpt must ground
+    again. If the call fails, every ungrounded claim is dropped.
+    """
+    notes: list[str] = []
+    misses: dict[int, GroundingMiss] = {}
+    for c in claims:
+        c.quote_lines, c.grounding, c.quote_extracted = [], "", ""
+        found = explain_quote(c.quote, lines, c.speaker)
+        if isinstance(found, Grounding):
+            _apply(c, found)
+        else:
+            misses[c.id] = found
+    failed = [c for c in claims if c.id in misses]
+    excerpts: dict[int, str] = {}
+    if failed:
+        runs = speaker_runs(lines)
+        windows = {c.id: candidate_windows(c, lines, runs) for c in failed}
+        asked = [c for c in failed if windows[c.id]]
+        if asked:
+            try:
+                batch = requote_llm(build_requote_prompt(asked, windows))
+                excerpts = {it.claim_id: it.excerpt.strip() for it in batch.items}
+            except Exception as exc:  # noqa: BLE001 - ungrounded claims are dropped, the run goes on
+                notes.append(
+                    (
+                        f"Requote call failed ({exc}); {len(failed)} ungrounded claim(s) "
+                        "removed before checking"
+                    )[:300]
+                )
+    for c in failed:
+        excerpt = excerpts.get(c.id, "")
+        g = ground_quote(excerpt, lines, c.speaker) if excerpt.casefold() not in ("", "none") else None
+        if g is None:
+            notes.append(_removal_note(c, misses[c.id]))
+            continue
+        notes.append(f'Requoted claim #{c.id}: "{c.quote[:120]}" -> "{g.text[:120]}"')
+        c.quote_extracted = c.quote
+        g.kind = GroundingKind.REQUOTED
+        _apply(c, g)
+    kept = [c for c in claims if c.quote_lines]
+    counts = Counter(c.grounding for c in kept)
+    joined = ", ".join(
+        f"#{c.id} ({len(c.quote_lines)} lines)" for c in kept if c.grounding == GroundingKind.JOINED.value
+    )
+    summary = (
+        "Quote grounding: "
+        + ", ".join(f"{counts[k.value]} {k.value}" for k in GroundingKind)
+        + f", {len(claims) - len(kept)} removed before checking"
+        + (f"; joined {joined}" if joined else "")
+    )
+    return kept, [summary, *notes]
+
+
+def default_requote_llm(settings: Settings) -> Callable[[str], RequoteBatch]:
+    from src.llm import generate_json
+
+    model = settings.judge_model or settings.gemini_model
+    return lambda prompt: generate_json(prompt, RequoteBatch, settings, label="requote", model=model)
