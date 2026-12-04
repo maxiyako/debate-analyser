@@ -2290,10 +2290,14 @@ def run_analysis(
     behavioral_for_critic, behavioral_fixed = for_critic(behavioral_raw, coerce_behavioral)
     moderator_for_critic, moderator_fixed = for_critic(moderator_raw, coerce_moderator)
 
-    from src.questions import default_question_llm, run_question_audit
+    from src.questions import default_extract_llm, default_question_llm, run_question_audit
 
     question_audit, q_notes = run_question_audit(
-        working_lines, smap, llm=default_question_llm(settings)
+        working_lines,
+        smap,
+        llm=default_question_llm(settings),
+        extract_llm=default_extract_llm(settings) if settings.question_extract_enabled else None,
+        extract_batch=settings.question_extract_batch,
     )
     pipeline_notes.extend(q_notes)
 

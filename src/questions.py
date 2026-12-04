@@ -469,6 +469,13 @@ _PROMPT = (
 )
 
 
+_OUTCOME_PROMPT = (
+    "Each block is a question a moderator put to a guest in a Slovak TV debate, "
+    "with the guest's answer. DEMAND says what answer was demanded; ENDED BY is "
+    "the line that closed the answer. Judge the answer.\n" + _OUTCOME_RULES
+)
+
+
 class ClassifiedQuestion(BaseModel):
     """The LLM answer as given: enums are plain strings so one invented value
     ('maybe') cannot void the whole batch and silence the audit for everyone."""
@@ -502,6 +509,20 @@ def build_question_prompt(items: list[QuestionItem]) -> str:
         for it in items
     ]
     return _PROMPT + "\n\n" + "\n\n".join(blocks)
+
+
+def build_outcome_prompt(items: list[QuestionItem]) -> str:
+    blocks = []
+    for it in items:
+        repeats = "".join(f"\n  repeated: {r}" for r in it.repeats)
+        blocks.append(
+            f"#{it.id} [{it.timestamp}] to {it.addressee}\n"
+            f"DEMAND: {it.demand or '-'}\n"
+            f"QUESTION: {it.question}{repeats}\n"
+            f"ANSWER ({it.answer_words} words): {it.answer_text[:ANSWER_CHARS]}\n"
+            f"ENDED BY: {it.ended_by or 'end of transcript'}"
+        )
+    return _OUTCOME_PROMPT + "\n\n" + "\n\n".join(blocks)
 
 
 def _grounded_evidence(evidence: list[str], answer_text: str) -> list[str]:
@@ -603,6 +624,40 @@ def classify_questions(
     return notes
 
 
+def classify_outcomes(
+    items: list[QuestionItem], *, llm: Callable[[str], QuestionClassification]
+) -> list[str]:
+    """Extracted items: kind is already set; the LLM judges only the answers to
+    challenging asks that got any answer at all."""
+    notes: list[str] = []
+    asked = []
+    for it in items:
+        if it.kind != QuestionKind.CHALLENGING:
+            it.outcome = None
+        elif it.answer_words == 0:
+            it.outcome = QuestionOutcome.INTERRUPTED
+        else:
+            asked.append(it)
+    if not asked:
+        return notes
+    by_id, duplicates = _answers(build_outcome_prompt(asked), llm)
+    for it in asked:
+        c = by_id.get(it.id)
+        if it.id in duplicates:
+            _unclassified(it, notes, f"Question audit: duplicate classification for question {it.id} ignored")
+            continue
+        if c is None:
+            _unclassified(it, notes, f"Question audit: #{it.id} [{it.timestamp}] not classified; not counted")
+            continue
+        if c.outcome and _as_enum(QuestionOutcome, c.outcome) is None:
+            _unclassified(
+                it, notes, f"Question audit: #{it.id} [{it.timestamp}] invalid outcome {c.outcome!r}; not counted"
+            )
+            continue
+        _settle(it, c, notes)
+    return notes
+
+
 def question_counts(items: list[QuestionItem]) -> dict[str, int]:
     challenging = [i for i in items if i.kind == QuestionKind.CHALLENGING]
     return {
@@ -638,18 +693,44 @@ def question_balance_finding(items: list[QuestionItem], guests: list[str]) -> st
 
 
 def run_question_audit(
-    lines: list[Line], smap: SpeakerMap, *, llm: Callable[[str], QuestionClassification]
+    lines: list[Line],
+    smap: SpeakerMap,
+    *,
+    llm: Callable[[str], QuestionClassification],
+    extract_llm: Callable[[str], AskBatch] | None = None,
+    extract_batch: int = 25,
 ) -> tuple[list[QuestionItem], list[str]]:
     moderator, guests = smap.moderator(), smap.guests()
     if not moderator or not guests:
         return [], ["Question audit skipped: no moderator or guests in the speaker map"]
     start_s = ts_seconds(smap.debate_start) if smap.debate_start else 0
-    items = extract_question_candidates(lines, moderator, guests, start_s)
+    notes: list[str] = []
+    extracted: list[QuestionItem] = []
+    if extract_llm is None:
+        legacy = extract_question_candidates(lines, moderator, guests, start_s)
+    else:
+        try:
+            extracted, fallback, notes = extract_items(
+                lines, moderator, guests, llm=extract_llm, batch=extract_batch
+            )
+            legacy = (
+                extract_question_candidates(lines, moderator, guests, start_s, within=fallback)
+                if fallback
+                else []
+            )
+        except Exception as exc:  # noqa: BLE001 - the `?` detector takes over
+            logger.warning("Question extraction failed: %s", exc)
+            notes = [f"Question extraction failed ({exc}); `?` detector used"[:300]]
+            extracted, legacy = [], extract_question_candidates(lines, moderator, guests, start_s)
+    items = sorted([*extracted, *legacy], key=lambda i: ts_seconds(i.timestamp))
+    for k, it in enumerate(items, 1):
+        it.id = k
     try:
-        notes = classify_questions(items, llm=llm)
+        notes += classify_questions(legacy, llm=llm)
+        notes += classify_outcomes(extracted, llm=llm)
     except Exception as exc:  # noqa: BLE001 - responsiveness becomes "no data"
         logger.warning("Question audit failed: %s", exc)
-        return [], [f"Question audit failed: {exc}"[:300]]
+        return [], [*notes, f"Question audit failed: {exc}"[:300]]
     return items, notes
 
 
@@ -658,4 +739,13 @@ def default_question_llm(settings) -> Callable[[str], QuestionClassification]:
 
     return lambda prompt: generate_json(
         prompt, QuestionClassification, settings, label="question_audit"
+    )
+
+
+def default_extract_llm(settings) -> Callable[[str], AskBatch]:
+    from src.llm import generate_json
+
+    model = settings.judge_model or settings.gemini_model
+    return lambda prompt: generate_json(
+        prompt, AskBatch, settings, label="question_extract", model=model, temperature=0.0
     )

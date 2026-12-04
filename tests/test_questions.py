@@ -313,6 +313,8 @@ from src.questions import (  # noqa: E402
     AskBatch,
     ExtractedAsk,
     Turn,
+    build_outcome_prompt,
+    classify_outcomes,
     extract_items,
     moderator_turns,
 )
@@ -536,3 +538,127 @@ def test_earlier_asks_reach_the_next_batch() -> None:
     extract_items(PRESS, KRAL, D9_GUESTS, llm=llm, batch=1)
     assert "EARLIER ASKS:\n" not in prompts[0]
     assert f"  1.1 to {SIM}: Majú peniaze?" in prompts[1]
+
+
+def _d9_smap() -> SpeakerMap:
+    return SpeakerMap(status="ok", debate_start="00:07", entries=[
+        SpeakerMapEntry(label="Speaker A", name=KRAL, role=SpeakerRole.MODERATOR),
+        SpeakerMapEntry(label="Speaker B", name=SIM, role=SpeakerRole.GUEST),
+        SpeakerMapEntry(label="Speaker C", name=BLA, role=SpeakerRole.GUEST),
+    ])
+
+
+def test_failed_batch_alone_falls_back_to_the_question_mark_detector() -> None:
+    def llm(prompt: str) -> AskBatch:
+        if "TURN 1 " in prompt:
+            raise RuntimeError("vertex down")
+        return AskBatch(asks=[
+            ExtractedAsk(turn_id=3, span="A vy, koľko to bude stáť?", addressee="Erik Tomáš", kind="challenging"),
+            ExtractedAsk(turn_id=4, span="Ďalšia téma, prečo ste hlasovali proti?",
+                         addressee="Marián Viskupič", kind="challenging"),
+        ])
+
+    def classify(prompt: str) -> QuestionClassification:
+        return QuestionClassification(items=[
+            ClassifiedQuestion(id=k, kind="challenging", outcome="answered") for k in (1, 2, 3)
+        ])
+
+    items, notes = run_question_audit(LINES, _smap(), llm=classify, extract_llm=llm, extract_batch=2)
+    assert [(i.id, i.timestamp, i.source) for i in items] == [
+        (1, "00:12", "legacy"), (2, "00:40", "extract"), (3, "00:50", "extract"),
+    ]
+    assert notes[0].startswith("Question extraction: turns 1-2 failed (vertex down)")
+
+
+def test_whole_extraction_failure_falls_back_to_the_detector(monkeypatch) -> None:
+    import src.questions as q
+
+    def broken(*a, **k):
+        raise ValueError("bad turn")
+
+    monkeypatch.setattr(q, "moderator_turns", broken)
+    items, notes = run_question_audit(LINES, _smap(), llm=_all_dodged, extract_llm=_asks())
+    assert {i.source for i in items} == {"legacy"} and len(items) == 3
+    assert notes[0] == "Question extraction failed (bad turn); `?` detector used"
+
+
+def _item(id: int, text: str, *, cut: bool = False) -> QuestionItem:
+    return QuestionItem(id=id, timestamp="00:10", addressee="A", question="Podpíšete to?", kind=CH,
+                        answer_text=text, answer_words=len(text.split()), cut_evidence=cut)
+
+
+def test_short_answers_are_judged_not_forced() -> None:
+    items = [
+        _item(1, "áno"),
+        _item(2, "jednoznačne áno, ja to hovorím stále."),
+        _item(3, "Ale veď to"),
+        _item(4, "Ale veď to", cut=True),
+        _item(5, ""),
+        _item(6, "To je technikália."),
+        _item(7, "áno"),
+    ]
+    prompts: list[str] = []
+
+    def llm(prompt: str) -> QuestionClassification:
+        prompts.append(prompt)
+        return QuestionClassification(items=[
+            ClassifiedQuestion(id=1, outcome="answered"),
+            ClassifiedQuestion(id=2, outcome="answered"),
+            ClassifiedQuestion(id=3, outcome="interrupted"),
+            ClassifiedQuestion(id=4, outcome="interrupted"),
+            ClassifiedQuestion(id=6, outcome="dodged", evidence=["To je technikália."]),
+            ClassifiedQuestion(id=7, outcome="dodged", evidence=["nie"]),
+        ])
+
+    notes = classify_outcomes(items, llm=llm)
+    assert [i.outcome for i in items] == [
+        ANSWERED, ANSWERED, ANSWERED, INTERRUPTED, INTERRUPTED, DODGED, ANSWERED,
+    ]
+    assert "#5" not in prompts[0]  # no words: interrupted without asking
+    assert notes == [
+        "Question audit: #3 [00:10] interrupted without cut evidence -> answered",
+        "Question audit: #7 [00:10] dodged without a grounded answer quote -> answered",
+    ]
+    assert items[5].evidence == ["[00:10] otázka: Podpíšete to?", "odpoveď: To je technikália."]
+
+
+def test_whole_short_evasion_is_its_own_evidence() -> None:
+    it = _item(1, "nie")
+
+    def llm(prompt: str) -> QuestionClassification:
+        return QuestionClassification(items=[ClassifiedQuestion(id=1, outcome="partial", evidence=["nie"])])
+
+    classify_outcomes([it], llm=llm)
+    assert it.outcome == PARTIAL
+
+
+def test_outcome_prompt_has_no_kind_taxonomy() -> None:
+    it = _item(1, "áno")
+    it.demand, it.repeats, it.ended_by = "Podpíšete?", ["[00:20] Tak podpíšete?"], "Braňo Král [00:30]: Ďalej."
+    prompt = build_outcome_prompt([it])
+    for word in ("kind", "challenging", "procedural", "rhetorical", "open invitation"):
+        assert word not in prompt
+    assert "Length is not evidence of evasion" in prompt
+    assert "DEMAND: Podpíšete?" in prompt
+    assert "  repeated: [00:20] Tak podpíšete?" in prompt
+    assert "ENDED BY: Braňo Král [00:30]: Ďalej." in prompt
+
+
+def test_non_challenging_extracted_items_are_not_judged() -> None:
+    it = _item(1, "áno")
+    it.kind = OPEN
+
+    def llm(prompt: str) -> QuestionClassification:
+        raise AssertionError("no call expected")
+
+    assert classify_outcomes([it], llm=llm) == []
+    assert it.outcome is None
+
+
+def test_run_question_audit_with_extraction() -> None:
+    def classify(prompt: str) -> QuestionClassification:
+        return QuestionClassification(items=[ClassifiedQuestion(id=1, outcome="interrupted")])
+
+    items, notes = run_question_audit(PRESS, _d9_smap(), llm=classify, extract_llm=_press_asks(SIM))
+    assert [(i.id, i.kind, i.outcome) for i in items] == [(1, CH, ANSWERED), (2, OPEN, None)]
+    assert notes == ["Question audit: #1 [01:07:14] interrupted without cut evidence -> answered"]
