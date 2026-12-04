@@ -9,7 +9,9 @@ change lands, and scores every later run against it.
 from __future__ import annotations
 
 import json
+import random
 import re
+from dataclasses import asdict
 from datetime import date
 from pathlib import Path
 from typing import Callable
@@ -327,6 +329,29 @@ def interpret_replay(
     return {"summary": summary, "cases": cases, "stale": stale, "notes": notes}
 
 
+def interruption_summary(transcript: str, debate_start: str | None) -> dict:
+    """Interruption counts per speaker and per holder, as the report would publish them."""
+    from src.scoring import debate_lines, overlap_entries, transcript_speaker_stats
+
+    lines = debate_lines(transcript, debate_start)
+    overlap = any(ln.crosstalk for ln in lines)
+    stats = transcript_speaker_stats(transcript, debate_start)
+    entries = overlap_entries(lines) if overlap else []
+    by_holder: dict[str, dict[str, int]] = {}
+    for e in entries:
+        row = by_holder.setdefault(e.entrant, {})
+        row[e.holder] = row.get(e.holder, 0) + 1
+    return {
+        "mode": "overlap" if overlap else "punctuation",
+        "speakers": {
+            s.speaker: {"interruptions": s.interruptions_caused, "floor_takeovers": s.floor_takeovers}
+            for s in sorted(stats.values(), key=lambda r: -r.interruptions_caused)
+        },
+        "by_holder": by_holder,
+        "entries": [asdict(e) for e in entries],
+    }
+
+
 @click.group()
 def cli() -> None:
     """Evaluation tools."""
@@ -536,6 +561,50 @@ def overlap(gold_path: Path, out_path: Path) -> None:
         f"dominant -{g['dominant_drop']:.2f} (max 0.05), misattributed {g['misattributed_delta']:+d} (max 0)"
     )
     click.echo(f"Written: {out_path}")
+
+
+@cli.command()
+@click.option("--only", multiple=True, required=True, help="Episode id(s).")
+@click.option("--reports", "reports_dir", type=click.Path(path_type=Path, exists=True), default=Path("data/reports"))
+@click.option("--transcripts", "transcripts_dir", type=click.Path(path_type=Path, exists=True), default=Path("data/transcripts"))
+@click.option("--sample", default=0, type=int, help="Print N random counted entries with context for review.")
+@click.option("--seed", default=0, type=int)
+def interruptions(
+    only: tuple[str, ...], reports_dir: Path, transcripts_dir: Path, sample: int, seed: int
+) -> None:
+    """Print interruption entries per speaker and per holder (offline, no LLM)."""
+    from src.transcript_lines import parse_lines
+
+    for ep in only:
+        rpath = reports_dir / f"{ep}.json"
+        payload = json.loads(rpath.read_text(encoding="utf-8")) if rpath.exists() else {}
+        start = (payload.get("speaker_map") or {}).get("debate_start")
+        transcript = (transcripts_dir / f"{ep}.corrected.txt").read_text(encoding="utf-8")
+        s = interruption_summary(transcript, start)
+
+        click.echo(f"{ep} mode={s['mode']} debate_start={start}")
+        click.echo(f"  {'speaker':<28}{'entries':>8}{'took_floor':>12}")
+        for name, row in s["speakers"].items():
+            click.echo(f"  {name:<28}{row['interruptions']:>8}{row['floor_takeovers']:>12}")
+        for entrant, holders in s["by_holder"].items():
+            parts = ", ".join(f"{h}: {n}" for h, n in sorted(holders.items(), key=lambda kv: -kv[1]))
+            click.echo(f"  {entrant} -> {parts}")
+
+        if sample and s["entries"]:
+            lines = parse_lines(transcript)
+            rng = random.Random(seed)
+            picked = rng.sample(s["entries"], min(sample, len(s["entries"])))
+            for n, e in enumerate(picked, 1):
+                idx = next(
+                    k for k, ln in enumerate(lines) if ln.ts == e["ts"] and ln.speaker == e["entrant"]
+                )
+                click.echo(
+                    f"\n  #{n} {e['entrant']} -> {e['holder']} at {e['ts']} "
+                    f"({e['words']} words, took_floor={e['took_floor']})"
+                )
+                for ln in lines[max(0, idx - 2) : idx + 3]:
+                    click.echo(f"    {ln.speaker} [{ln.ts}]: {ln.text[:160]}")
+        click.echo("")
 
 
 if __name__ == "__main__":

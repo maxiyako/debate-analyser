@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from src.eval import base_id, load_dates, rejudge_reports, report_files
+from src.eval import base_id, interruption_summary, load_dates, rejudge_reports, report_files
 from src.judge import JudgeAxes, JudgeOutput
 from src.tools.page import PageResult
 
@@ -235,3 +235,29 @@ def test_interpret_replay_only_and_runs(tmp_path: Path) -> None:
         labels={"downgrade", "keep"}, only={"100#0"}, runs=2, no_check=True,
     )
     assert [(c["index"], c["run"]) for c in out["cases"]] == [(0, 1), (0, 2)]
+
+
+def test_interruption_summary_overlap() -> None:
+    transcript = (
+        "Hosť [00:00]: Rozpočet je v poriadku a deficit klesá.\n"
+        "Moderátor [00:05]: (cez seba) Ale to nie je pravda.\n"
+        "Moderátor [00:07]: Pýtam sa vás na dlh.\n"
+    )
+    s = interruption_summary(transcript, None)
+    assert s["mode"] == "overlap"
+    assert s["speakers"]["Moderátor"] == {"interruptions": 1, "floor_takeovers": 1}
+    assert s["by_holder"] == {"Moderátor": {"Hosť": 1}}
+    assert s["entries"][0]["words"] == 5
+
+
+def test_interruption_summary_punctuation() -> None:
+    transcript = (
+        "Moderator [00:00]: Dobrý večer, vitajte v diskusii.\n"
+        "A [00:05]: Chcem povedať, že rozpočet\n"
+        "B [00:08]: To nie je pravda!\n"
+        "A [00:10]: Nechajte ma dohovoriť.\n"
+    )
+    s = interruption_summary(transcript, None)
+    assert s["mode"] == "punctuation"
+    assert s["speakers"]["B"] == {"interruptions": 1, "floor_takeovers": 0}
+    assert s["by_holder"] == {} and s["entries"] == []
