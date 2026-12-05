@@ -33,6 +33,7 @@ _QUESTION = re.compile(r"[^.!?]*\?")
 _VOCATIVE = re.compile(r"\b(?:pán|pani|pane)\s+([^\W\d_]+)", re.IGNORECASE)
 _TERMINAL = re.compile(r"[.!?…]$")
 _TS_ANY = re.compile(r"\[[\d:]+\]")
+_REPEAT_KEY = re.compile(r"(?i)^TURN\s+")
 
 
 def _questions(text: str) -> list[str]:
@@ -324,7 +325,7 @@ def extract_asks(
                     ts=by_no[g.line_nos[0]].ts,
                     addressee=addressee,
                     demand=a.demand.strip(),
-                    repeat_of=(a.repeat_of or "").strip() or None,
+                    repeat_of=_REPEAT_KEY.sub("", (a.repeat_of or "").strip()) or None,
                 )
             )
     return asks, failed, notes

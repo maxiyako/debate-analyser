@@ -495,6 +495,21 @@ def test_repeat_to_another_guest_is_a_new_item() -> None:
     assert notes == ["Question extraction: ask 2.1 [01:07:16] repeat_of 1.1 rejected; counted as new"]
 
 
+def test_repeat_of_with_turn_prefix_still_merges() -> None:
+    # Live model sometimes writes "TURN 1.1" instead of "1.1".
+    llm = _asks(
+        ExtractedAsk(turn_id=1, span="Majú peniaze na to?", addressee=SIM, kind="challenging",
+                     demand="Majú Demokrati peniaze na kampaň?"),
+        ExtractedAsk(turn_id=2, span="Aj ste sa pýtali, že z akých zdrojov?", addressee=SIM,
+                     kind="challenging", demand="Z akých zdrojov?", repeat_of="TURN 1.1"),
+        ExtractedAsk(turn_id=3, span="Môžte povedať ešte nejaké výsledky?", addressee=SIM, kind="open"),
+    )
+    items, _, notes = extract_items(PRESS, KRAL, D9_GUESTS, llm=llm, batch=25)
+    assert notes == []
+    assert [(i.timestamp, i.kind) for i in items] == [("01:07:14", CH), ("01:07:21", OPEN)]
+    assert items[0].repeats == ["[01:07:16] Aj ste sa pýtali, že z akých zdrojov"]
+
+
 def test_cut_evidence_from_crosstalk_after_the_last_answer_line() -> None:
     lines = parse_lines(
         "Juraj Blanár [20:00]: Dobrý deň.\n"
